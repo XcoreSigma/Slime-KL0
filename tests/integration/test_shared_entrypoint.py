@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 import copy
 import importlib
+import importlib.util
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -18,9 +19,9 @@ import threading
 import types
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from slime_kl0.backends.megatron import CollectiveSyncError
+from slime_kl0.backends.megatron import CollectiveSyncError, load_megatron_kl0
 from slime_kl0.integrations.slime import entrypoint
 from slime_kl0.integrations.slime.entrypoint import (
     DEFAULT_ACTOR_REGISTRY_NAMESPACE,
@@ -42,7 +43,12 @@ from slime_kl0.integrations.slime.shared_actor import (
     create_shared_megatron_actor_cls,
 )
 
-from ._fake_megatron_kl0 import FakeKL0Config, make_fake_megatron_kl0
+from ._fake_megatron_kl0 import (
+    FakeKL0Config,
+    default_generate,
+    default_generate_continuous,
+    make_fake_megatron_kl0,
+)
 
 
 def _serializable_test_reward_fn(_args, sample) -> float:
@@ -815,6 +821,116 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
             ):
                 with self.assertRaises(ImportError):
                     build_runtime_context_from_actor(actor)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("megatron_kl0") is not None,
+    "requires megatron-kl0==0.2.0 to be importable",
+)
+class TestRealMegatronKL0Integration(unittest.TestCase):
+    """Two-package CPU integration against the real megatron_kl0==0.2.0 package."""
+
+    def test_real_megatron_kl0_fixed_and_continuous_roundtrip(self):
+        import megatron_kl0
+        import megatron_kl0.engine as real_engine_mod
+
+        api = load_megatron_kl0()
+        self.assertEqual(api.version, "0.2.0")
+        self.assertIs(api.KL0Engine, megatron_kl0.KL0Engine)
+        self.assertIs(api.RuntimeContext, megatron_kl0.RuntimeContext)
+        self.assertIs(api.KL0Config, megatron_kl0.KL0Config)
+
+        fake_report = SimpleNamespace(uninstalled=False, uninstall=Mock())
+        continuous_calls: list[dict] = []
+
+        def _fake_install(model, cfg, **_kw):
+            self.assertIsInstance(model, _FakeModel)
+            self.assertIsInstance(cfg, megatron_kl0.KL0Config)
+            return fake_report
+
+        def _fake_run_rollout(ctx, cfg, backend_name, prompts, max_new_tokens, seed=0, **_kw):
+            self.assertIsInstance(ctx, megatron_kl0.RuntimeContext)
+            self.assertIsInstance(cfg, megatron_kl0.KL0Config)
+            return default_generate(ctx, cfg, prompts, max_new_tokens, seed)
+
+        def _fake_rollout_continuous(
+            ctx, cfg, backend_name, requests, *, slot_capacity=0, per_request_rng=False, **_kw
+        ):
+            self.assertIsInstance(ctx, megatron_kl0.RuntimeContext)
+            self.assertIsInstance(cfg, megatron_kl0.KL0Config)
+            self.assertTrue(all(isinstance(r, megatron_kl0.RolloutRequest) for r in requests))
+            continuous_calls.append(
+                {
+                    "slot_capacity": slot_capacity,
+                    "per_request_rng": per_request_rng,
+                    "seeds": [r.seed for r in requests],
+                    "request_ids": [r.request_id for r in requests],
+                }
+            )
+            return default_generate_continuous(
+                ctx,
+                cfg,
+                requests,
+                slot_capacity=slot_capacity,
+                per_request_rng=per_request_rng,
+            )
+
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            with (
+                patch.object(real_engine_mod, "install_kl0", side_effect=_fake_install),
+                patch.object(real_engine_mod, "run_rollout", side_effect=_fake_run_rollout),
+                patch.object(real_engine_mod, "rollout_continuous", side_effect=_fake_rollout_continuous),
+            ):
+                # Continuous mode through real KL0Engine + RolloutRequest + make_request_seed + evidence audit.
+                args = _valid_args(
+                    tdir,
+                    kl0_config=None,
+                    kl0_actor_registry_name="job-real-two-pkg",
+                    kl0_continuous_batching=True,
+                    kl0_slot_capacity=4,
+                    rollout_batch_size=2,
+                    rollout_max_response_len=2,
+                )
+                actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
+                actor = actor_cls(rank=0, world_size=1)
+                actor.init(args, role="actor")
+                bind_shared_actors([actor], registry_name="job-real-two-pkg", use_ray=False)
+                try:
+                    ds = _GroupedDataSource(
+                        [
+                            [[_FakeSample(index=0, prompt=[10, 11]), _FakeSample(index=1, prompt=[12, 13])]],
+                        ]
+                    )
+                    out0 = generate_shared_rollout(args, rollout_id=0, data_source=ds)
+                    self.assertEqual(len(continuous_calls), 1)
+                    self.assertTrue(continuous_calls[0]["per_request_rng"])
+                    self.assertEqual(continuous_calls[0]["slot_capacity"], 4)
+                    self.assertEqual(len(set(continuous_calls[0]["seeds"])), 2)
+
+                    dp_batch = _split_by_dp_no_metadata(out0.samples, 0, 1)
+                    actor.train_actor(0, dp_batch)
+                    reports = actor.get_kl0_state()["audit_reports"]
+                    self.assertEqual(len(reports), 1)
+                    self.assertTrue(reports[0].exact)
+                    self.assertEqual(reports[0].bit_diffs, 0)
+                    self.assertEqual(actor.update_weights(), "1")
+
+                    # Fixed mode through the same real KL0Engine.
+                    fixed_out = actor.generate_shared_rollout(
+                        {"req-a": [7, 8]},
+                        rollout_id=1,
+                        response_length=2,
+                        seed=42,
+                    )
+                    self.assertEqual(fixed_out["weight_version"], "1")
+                    self.assertEqual(len(fixed_out["traces"]), 1)
+                    self.assertEqual(fixed_out["traces"][0]["request_id"], "req-a")
+                    self.assertEqual(len(fixed_out["traces"][0]["tokens"]), 4)
+                    actor.close_kl0()
+                    fake_report.uninstall.assert_called_once()
+                finally:
+                    unbind_shared_actors("job-real-two-pkg", use_ray=False)
 
 
 if __name__ == "__main__":

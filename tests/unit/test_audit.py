@@ -40,14 +40,11 @@ class TensorTests(unittest.TestCase):
     def test_same_fp32_contract(self):
         import torch
 
-        from slime_kl0.megatron.audit.kl0 import compare_logprobs
-
         x = torch.tensor([-0.0, -1.0, -2.5])
         for y in (x.clone(), torch.tensor([0.0, -1.00000001, -2.0]), x.flip(0)):
             traces = [Trace("r", "v", (1, 2, 3, 4), tuple(t.tolist())) for t in (x, y)]
             expected = compare(*traces)
             self.assertEqual(compare_tensor_logprobs(x, y), expected)
-            self.assertEqual(compare_logprobs(x, y)["bit_diffs"], expected.bit_diffs)
 
     def test_reject_invalid_evidence(self):
         import torch

@@ -1,4 +1,3 @@
-# Modified for Slime-KL0.
 """Device-side comparisons for already aligned, unpadded observations."""
 
 from .trace import AuditResult

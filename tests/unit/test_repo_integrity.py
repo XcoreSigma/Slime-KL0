@@ -67,26 +67,50 @@ class TestRepoIntegrity(unittest.TestCase):
         self.assertEqual(broken, [], f"Broken markdown links found: {broken}")
 
     def test_slime_adapters_use_only_top_level_megatron_kl0_api(self):
-        src_pkg = REPO_ROOT / "src" / "slime_kl0"
         violations: list[str] = []
-        for path in sorted(src_pkg.rglob("*.py")):
-            rel = path.relative_to(src_pkg).as_posix()
-            if rel.startswith("megatron/"):
-                continue
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name == "slime_kl0.megatron" or alias.name.startswith("slime_kl0.megatron."):
-                            violations.append(f"{rel}: imports legacy {alias.name}")
-                        if alias.name.startswith("megatron_kl0."):
-                            violations.append(f"{rel}: imports private submodule {alias.name}")
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    if node.module == "slime_kl0.megatron" or node.module.startswith("slime_kl0.megatron."):
-                        violations.append(f"{rel}: imports legacy {node.module}")
-                    if node.module.startswith("megatron_kl0."):
-                        violations.append(f"{rel}: imports private submodule {node.module}")
+        for root_name in ("src", "tests"):
+            root = REPO_ROOT / root_name
+            for path in sorted(root.rglob("*.py")):
+                rel = path.relative_to(REPO_ROOT).as_posix()
+                tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            if (
+                                alias.name == "slime_kl0.megatron"
+                                or alias.name.startswith("slime_kl0.megatron.")
+                                or alias.name == "slime_kl0.models"
+                                or alias.name.startswith("slime_kl0.models.")
+                            ):
+                                violations.append(f"{rel}: imports removed {alias.name}")
+                            if root_name == "src" and alias.name.startswith("megatron_kl0."):
+                                violations.append(f"{rel}: imports private submodule {alias.name}")
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        if (
+                            node.module == "slime_kl0.megatron"
+                            or node.module.startswith("slime_kl0.megatron.")
+                            or node.module == "slime_kl0.models"
+                            or node.module.startswith("slime_kl0.models.")
+                        ):
+                            violations.append(f"{rel}: imports removed {node.module}")
+                        if root_name == "src" and node.module.startswith("megatron_kl0."):
+                            violations.append(f"{rel}: imports private submodule {node.module}")
         self.assertEqual(violations, [], "Boundary violations:\n" + "\n".join(violations))
+
+    def test_no_legacy_provenance_headers(self):
+        marker = "Modified for " + "Slime-KL0"
+        checked = [
+            *sorted((REPO_ROOT / "src").rglob("*.py")),
+            *sorted((REPO_ROOT / "tests").rglob("*.py")),
+            *sorted((REPO_ROOT / "scripts").glob("*.sh")),
+            *sorted(REPO_ROOT.rglob("*.md")),
+        ]
+        offenders = [
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in checked
+            if marker in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(offenders, [], f"Legacy provenance markers remain: {offenders}")
 
     def test_scripts_require_megatron_kl0_and_resolve_e2e_env(self):
         script = REPO_ROOT / "scripts" / "run_e2e.sh"

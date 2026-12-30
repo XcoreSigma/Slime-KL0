@@ -1,4 +1,3 @@
-# Modified for Slime-KL0.
 """Aggregate audit counts across ranks and checked optimizer steps."""
 
 from __future__ import annotations
