@@ -125,9 +125,6 @@ def apply_trace_to_sample(
     elif not hasattr(sample, "response") or getattr(sample, "response") is None:
         sample.response = ""
 
-    if rollout_id is not None:
-        sample.rollout_id = rollout_id
-
     resolved_status = _resolve_sample_status(sample, stop_reason=stop_reason, status=status)
     if resolved_status is not None:
         sample.status = resolved_status
@@ -135,6 +132,10 @@ def apply_trace_to_sample(
     meta = getattr(sample, "metadata", None)
     if not isinstance(meta, dict):
         meta = {}
+    # slime groups loss denominators by Sample.rollout_id (one execution).
+    # A training iteration can contain many independent executions.
+    if rollout_id is not None:
+        meta["kl0_rollout_id"] = rollout_id
     meta["kl0_request_id"] = trace.request_id
     meta["kl0_weight_version"] = trace.weight_version
     meta["kl0_backend"] = backend

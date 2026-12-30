@@ -75,6 +75,17 @@ for i in (4, 8):
         with self.assertRaises(FileExistsError):
             audit_batch(self.args, 2, data)
 
+    def test_training_iteration_does_not_change_loss_groups(self):
+        from slime_kl0 import Trace
+        from slime_kl0.integrations.slime.samples import apply_trace_to_sample
+
+        samples = [SimpleNamespace(index=i, rollout_id=rid) for i, rid in enumerate((None, None, 7, 7))]
+        for item in samples:
+            apply_trace_to_sample(item, Trace(str(item.index), "1", (1, 2), (-1.0,)), rollout_id=42)
+            self.assertEqual(item.metadata["kl0_rollout_id"], 42)
+        groups = [s.rollout_id if s.rollout_id is not None else s.index for s in samples]
+        self.assertEqual(groups, [0, 1, 7, 7])
+
     def test_missing_and_reused_evidence(self):
         capture_sample(self.args, self.sample, rollout_id=1, evaluation=True)
         with self.assertRaises(FileNotFoundError):
