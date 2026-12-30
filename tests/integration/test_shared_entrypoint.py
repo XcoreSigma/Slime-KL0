@@ -38,9 +38,14 @@ from slime_kl0.integrations.slime.entrypoint import (
 from slime_kl0.integrations.slime.shared_actor import (
     _fixed_rank_seed,
     _make_rollout_fn_output,
+    _resolve_actor_rank_world,
     audit_shared_rollout_data,
     build_runtime_context_from_actor,
     create_shared_megatron_actor_cls,
+)
+from slime_kl0.integrations.slime.sync import (
+    plan_continuous_ep_shards,
+    plan_fixed_ep_shards,
 )
 
 from ._fake_megatron_kl0 import (
@@ -792,6 +797,69 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
         ranges.sort()
         for prev, curr in zip(ranges, ranges[1:], strict=False):
             self.assertLess(prev[1], curr[0], f"seed intervals overlapped: {prev} vs {curr}")
+
+    def test_multinode_8gpu_and_16gpu_rank_resolution_sharding_and_preflight(self):
+        # 2-node x 8-GPU (16 total ranks): node 1 global ranks 8..15 must map to local_rank 0..7.
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+
+            saved_lr = os.environ.pop("LOCAL_RANK", None)
+            try:
+                for global_rank in range(16):
+                    actor = SimpleNamespace(
+                        _rank=global_rank,
+                        _world_size=16,
+                        args=SimpleNamespace(actor_num_nodes=2, actor_num_gpus_per_node=8),
+                    )
+                    rank, local_rank, world_size = _resolve_actor_rank_world(actor)
+                    self.assertEqual(rank, global_rank)
+                    self.assertEqual(local_rank, global_rank % 8)
+                    self.assertEqual(world_size, 16)
+
+                # Explicit 8-GPU single-node resolution with no _world_size attribute on actor.
+                actor8 = SimpleNamespace(
+                    _rank=7,
+                    args=SimpleNamespace(actor_num_nodes=1, actor_num_gpus_per_node=8),
+                )
+                self.assertEqual(_resolve_actor_rank_world(actor8), (7, 7, 8))
+            finally:
+                if saved_lr is not None:
+                    os.environ["LOCAL_RANK"] = saved_lr
+
+        # EP=8 and EP=16 shard planning across 64 requests (B=64).
+        req_ids = [f"r0-idx{i}" for i in range(64)]
+        prompts = [[10, 11, i] for i in range(64)]
+        budgets = [512] * 64
+        seeds = [1000 + i for i in range(64)]
+        for ws in (8, 16):
+            fixed_plan = plan_fixed_ep_shards(req_ids, prompts, world_size=ws)
+            self.assertEqual(len(fixed_plan.shards), ws)
+            self.assertEqual(fixed_plan.pad_to, 64 // ws)
+            self.assertEqual(sum(len(s.request_ids) for s in fixed_plan.shards), 64)
+
+            cont_plan = plan_continuous_ep_shards(req_ids, prompts, budgets, seeds, world_size=ws)
+            self.assertEqual(len(cont_plan.shards), ws)
+            self.assertEqual(sum(len(s.requests) for s in cont_plan.shards), 64)
+
+        # 16-rank concurrent preflight + rollout executes cleanly with zero deadlock.
+        fake_megatron, _tracker = make_fake_megatron_kl0()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+            actors, hub = self._make_barrier_actors(Path(tmp), world_size=16)
+            results, errors = self._run_concurrent(
+                [
+                    lambda a=a: a.generate_shared_rollout(
+                        {f"q{a.rank}": [1, 2, a.rank]},
+                        rollout_id=0,
+                        response_length=2,
+                        seed=_fixed_rank_seed(42, 0, a.rank, 16, 4),
+                    )
+                    for a in actors
+                ]
+            )
+            self.assertTrue(all(e is None for e in errors), f"unexpected errors: {errors}")
+            self.assertEqual(hub.calls, 1)
+            self.assertEqual(len(results), 16)
+            self.assertTrue(all(r["weight_version"] == "0" for r in results))
 
     def test_broken_slime_import_is_not_swallowed(self):
         fake_megatron, _tracker = make_fake_megatron_kl0()

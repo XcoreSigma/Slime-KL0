@@ -193,11 +193,26 @@ These are application attributes, not additional slime CLI flags. Require
 the rollout engine to report the synchronized version in its response.
 
 The [hooks](../src/slime_kl0/integrations/slime/dual_engine.py) publish
-`rollout-<id>/rank-<rank>.jsonl` once per rank per rollout. Missing evidence,
-masked responses, version skew and altered rollout data raise errors.
-The default policy writes numerical differences for inspection. Set
+`rollout-<id>/rank-<rank>.summary.json` (and `rollout-<id>/rank-<rank>.jsonl`
+for same-version pairs) once per rank per rollout. To keep
+`args.kl0_training_weight_version` automatically synced with slime's live
+`weight_updater.weight_version` on every Megatron rank without altering training
+or weight updates, wrap the training actor with
+`create_dual_engine_audit_actor_cls()` (or `DualEngineAuditActorMixin`).
+Missing evidence, masked responses, version skew and altered rollout data raise
+errors. The default policy writes numerical differences for inspection. Set
 `args.kl0_policy = "strict"` to raise after writing differences.
 The driver must propagate worker failures to the entire group.
+
+For asynchronous disaggregated rollouts
+(`slime.rollout.fully_async_rollout.generate_rollout_fully_async`), pass
+`--kl0-backend sglang --kl0-policy report --kl0-allow-stale-versions`.
+In this report-only mode, sample evidence is indexed across rollout boundaries
+(`by-index/sample-<idx>.json`) and older integer rollout versions
+(`rollout_ver <= train_ver`) are measured instead of rejected, recording
+`weight_version_lags`, `max_weight_version_lag`, `mean_weight_version_lag` and
+`stale_requests` in `rank-<rank>.summary.json`. Future versions and `--kl0-policy strict`
+remain rejected.
 
 ```bash
 slime-kl0 audit --backend sglang --policy strict /path/to/rollout-0/rank-0.jsonl

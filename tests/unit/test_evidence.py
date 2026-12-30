@@ -137,3 +137,155 @@ for i in (4, 8):
         self.assertFalse(recorder.audit_training_batch(4, self.data, training_weight_version=5).exact)
         with self.assertRaises(DualEngineAuditError):
             recorder.write_jsonl(Path(self.args.kl0_trace_dir, "missing.jsonl"))
+
+    def test_async_dual_engine_cross_rollout_and_staleness_reporting(self):
+        from slime_kl0.integrations.slime.dual_engine import create_dual_engine_audit_actor_cls
+        from slime_kl0.integrations.slime.options import add_kl0_arguments
+        import argparse
+
+        parser = add_kl0_arguments(argparse.ArgumentParser())
+        parsed = parser.parse_args(
+            [
+                "--kl0-backend",
+                "sglang",
+                "--kl0-policy",
+                "report",
+                "--kl0-trace-dir",
+                self.args.kl0_trace_dir,
+                "--kl0-run-dir",
+                "/tmp/run",
+                "--kl0-actor-registry-name",
+                "reg-1",
+                "--kl0-tokenizer-path",
+                "/models/tok",
+                "--kl0-reward-fn-path",
+                "pkg.reward",
+                "--kl0-continuous-batching",
+                "--kl0-slot-capacity",
+                "32",
+                "--kl0-allow-stale-versions",
+            ]
+        )
+        self.assertTrue(parsed.kl0_allow_stale_versions)
+        self.assertTrue(parsed.kl0_continuous_batching)
+        self.assertEqual(parsed.kl0_slot_capacity, 32)
+        self.assertEqual(parsed.kl0_trace_dir, self.args.kl0_trace_dir)
+
+        async_args = SimpleNamespace(
+            kl0_backend="sglang",
+            kl0_policy="report",
+            kl0_trace_dir=self.args.kl0_trace_dir,
+            kl0_allow_stale_versions=True,
+            rank=2,
+            kl0_training_weight_version="7",
+        )
+        # Sample 10 captured with rollout_id=None (fully_async worker) at weight version 5 (lag=2).
+        s_stale = SimpleNamespace(
+            tokens=[9, 7],
+            response_length=1,
+            metadata={},
+            index=10,
+            rollout_log_probs=[-0.5],
+            weight_versions=["5"],
+        )
+        # Sample 11 captured under rollout_id=0 at weight version 7 (lag=0, on-policy),
+        # consumed later at rollout_id=3.
+        s_fresh = SimpleNamespace(
+            tokens=[11, 12],
+            response_length=1,
+            metadata={},
+            index=11,
+            rollout_log_probs=[-0.25],
+            weight_versions=["7"],
+        )
+        capture_sample(async_args, s_stale, rollout_id=None)
+        capture_sample(async_args, s_fresh, rollout_id=0)
+
+        # Default sync load_batch rejects cross-rollout lookup.
+        batch_data = {
+            "sample_indices": [10, 11],
+            "tokens": [[9, 7], [11, 12]],
+            "response_lengths": [1, 1],
+            "rollout_log_probs": [[-0.5], [-0.25]],
+            "log_probs": [[-0.375], [-0.25]],
+            "loss_masks": [[1], [1]],
+        }
+        with self.assertRaises(FileNotFoundError):
+            load_batch(self.args.kl0_trace_dir, 3, batch_data, allow_cross_rollout=False)
+
+        report = audit_batch(async_args, 3, batch_data)
+        self.assertEqual(report.compared_requests, 2)
+        self.assertEqual(report.positions, 2)
+        self.assertEqual(report.bit_diffs, 1)
+        self.assertAlmostEqual(report.max_abs, 0.125)
+        self.assertEqual(report.stale_requests, 1)
+        self.assertEqual(report.max_weight_version_lag, 2)
+        self.assertAlmostEqual(report.mean_weight_version_lag, 1.0)
+        self.assertFalse(report.exact)
+
+        summary_path = Path(self.args.kl0_trace_dir, "rollout-3/rank-2.summary.json")
+        jsonl_path = Path(self.args.kl0_trace_dir, "rollout-3/rank-2.jsonl")
+        self.assertTrue(summary_path.is_file())
+        self.assertTrue(jsonl_path.is_file())
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["max_weight_version_lag"], 2)
+        self.assertEqual(summary["stale_requests"], 1)
+        # Only lag==0 pair is exported to strict-schema JSONL.
+        self.assertEqual(len(jsonl_path.read_text(encoding="utf-8").splitlines()), 1)
+
+        # Strict policy is rejected in async mode.
+        strict_async_args = SimpleNamespace(**vars(async_args))
+        strict_async_args.kl0_policy = "strict"
+        with self.assertRaisesRegex(ValueError, "report policy"):
+            audit_batch(strict_async_args, 4, batch_data)
+
+        # Future rollout version (> train version) is still rejected even in async report mode.
+        s_future = SimpleNamespace(
+            tokens=[5, 6],
+            response_length=1,
+            metadata={},
+            index=12,
+            rollout_log_probs=[-0.5],
+            weight_versions=["9"],
+        )
+        capture_sample(async_args, s_future, rollout_id=4)
+        with self.assertRaises(DualEngineAuditError):
+            audit_batch(
+                async_args,
+                4,
+                {
+                    "sample_indices": [12],
+                    "tokens": [[5, 6]],
+                    "response_lengths": [1],
+                    "rollout_log_probs": [[-0.5]],
+                    "log_probs": [[-0.5]],
+                    "loss_masks": [[1]],
+                },
+            )
+
+        # DualEngineAuditActorMixin keeps args.kl0_training_weight_version & args.rank synced.
+        class _DummyBase:
+            def __init__(self, rank: int) -> None:
+                self._rank = rank
+                self.args = SimpleNamespace()
+                self.weight_updater = SimpleNamespace(weight_version=0)
+                self.seen_versions: list[str] = []
+
+            def train_actor(self, rollout_id, rollout_data, external_data=None):
+                self.seen_versions.append(self.args.kl0_training_weight_version)
+
+            def update_weights(self):
+                self.weight_updater.weight_version += 1
+                return "ok"
+
+        dual_cls = create_dual_engine_audit_actor_cls(_DummyBase)
+        actor = dual_cls(rank=5)
+        self.assertEqual(actor.update_weights(), "ok")
+        self.assertEqual(actor.args.kl0_training_weight_version, "1")
+        self.assertEqual(actor.args.rank, 5)
+        actor.train_actor(0, {})
+        self.assertEqual(actor.seen_versions, ["1"])
+        self.assertEqual(actor.update_weights(), "ok")
+        state = actor.get_kl0_dual_state()
+        self.assertEqual(state["rank"], 5)
+        self.assertEqual(state["weight_version"], "2")

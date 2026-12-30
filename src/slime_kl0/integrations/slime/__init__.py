@@ -1,9 +1,11 @@
 """Slime/Ray integration adapters for shared Megatron rollout and dual-engine audits."""
 
 from .dual_engine import (
+    DualEngineAuditActorMixin,
     DualEngineAuditError,
     DualEngineAuditRecorder,
     DualEngineAuditReport,
+    create_dual_engine_audit_actor_cls,
     make_rollout_data_postprocess_hook,
     make_rollout_sample_hook,
 )
@@ -32,6 +34,7 @@ from .sync import (
 
 __all__ = [
     "CollectiveSyncError",
+    "DualEngineAuditActorMixin",
     "DualEngineAuditError",
     "DualEngineAuditRecorder",
     "DualEngineAuditReport",
@@ -42,6 +45,7 @@ __all__ = [
     "add_kl0_arguments",
     "apply_trace_to_sample",
     "configure_kl0",
+    "create_dual_engine_audit_actor_cls",
     "create_shared_megatron_actor_cls",
     "extract_prompt_tokens",
     "from_sample",

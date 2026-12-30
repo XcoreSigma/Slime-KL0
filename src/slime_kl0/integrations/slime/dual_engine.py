@@ -38,20 +38,71 @@ class DualEngineAuditReport:
     version_mismatches: tuple[tuple[str, str, str], ...] = ()
     in_transit_mutations: tuple[str, ...] = ()
     per_request: dict[str, AuditResult] = field(default_factory=dict)
+    weight_version_lags: dict[str, int] = field(default_factory=dict)
 
     @property
     def mode(self) -> EngineMode:
         return Backend(self.backend).mode
 
     @property
+    def max_weight_version_lag(self) -> int:
+        return max(self.weight_version_lags.values(), default=0)
+
+    @property
+    def mean_weight_version_lag(self) -> float:
+        if not self.weight_version_lags:
+            return 0.0
+        return sum(self.weight_version_lags.values()) / len(self.weight_version_lags)
+
+    @property
+    def stale_requests(self) -> int:
+        return sum(1 for lag in self.weight_version_lags.values() if lag > 0)
+
+    @property
     def exact(self) -> bool:
         return (
             self.positions > 0
             and self.bit_diffs == 0
+            and self.max_weight_version_lag == 0
             and not self.missing_rollout_ids
             and not self.version_mismatches
             and not self.in_transit_mutations
         )
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "rollout_id": self.rollout_id,
+            "rank": self.rank,
+            "backend": self.backend,
+            "mode": self.mode.value,
+            "weight_version": self.weight_version,
+            "compared_requests": self.compared_requests,
+            "positions": self.positions,
+            "bit_diffs": self.bit_diffs,
+            "max_abs": self.max_abs,
+            "first_diff": list(self.first_diff) if self.first_diff is not None else None,
+            "stale_requests": self.stale_requests,
+            "max_weight_version_lag": self.max_weight_version_lag,
+            "mean_weight_version_lag": self.mean_weight_version_lag,
+            "weight_version_lags": dict(self.weight_version_lags),
+            "missing_rollout_ids": list(self.missing_rollout_ids),
+            "version_mismatches": [list(item) for item in self.version_mismatches],
+            "in_transit_mutations": list(self.in_transit_mutations),
+            "exact": self.exact,
+        }
+
+
+def _parse_nonneg_int_version(version: str) -> int | None:
+    if version.isascii() and version.isdigit():
+        return int(version)
+    return None
+
+
+def _is_async_dual_engine(args: Any) -> bool:
+    if getattr(args, "kl0_allow_stale_versions", False):
+        return True
+    rollout_fn = getattr(args, "rollout_function_path", None) or ""
+    return "fully_async" in str(rollout_fn)
 
 
 def _trace_to_dict(trace: Trace) -> dict[str, Any]:
@@ -140,14 +191,23 @@ class DualEngineAuditRecorder:
         request_ids: Sequence[str] | None = None,
         strict: bool = False,
         fail_on_missing: bool = False,
+        allow_stale_versions: bool = False,
     ) -> DualEngineAuditReport:
         """Compare pre-update trainer ``log_probs`` against original rollout traces (audit-only).
 
         Requires an explicit ``training_weight_version`` so stale rollout versions can never pass
         by inheriting the rollout's own label. Never mutates ``rollout_data`` and never substitutes
         trainer logprobs for missing rollout logprobs.
+
+        When ``allow_stale_versions=True`` (for off-policy async dual-engine rollouts in report
+        mode only), older integer rollout versions ``<= training_weight_version`` are measured
+        instead of skipped and their policy age is recorded in ``weight_version_lags``. Future or
+        non-numeric mismatched versions are still rejected.
         """
+        if allow_stale_versions and strict:
+            raise ValueError("allow_stale_versions requires report policy (cannot combine with strict=True)")
         train_ver = _identifier(training_weight_version, "explicit training_weight_version")
+        train_ver_int = _parse_nonneg_int_version(train_ver)
         tokens_list = rollout_data.get("tokens")
         resp_lengths = rollout_data.get("response_lengths")
         train_lps = rollout_data.get("log_probs")
@@ -167,6 +227,7 @@ class DualEngineAuditRecorder:
         version_mismatches: list[tuple[str, str, str]] = []
         in_transit_mutations: list[str] = []
         per_request: dict[str, AuditResult] = {}
+        weight_version_lags: dict[str, int] = {}
 
         for idx in range(count):
             req_id = ids[idx]
@@ -197,14 +258,27 @@ class DualEngineAuditRecorder:
 
             if batch_versions is not None and _version(batch_versions[idx]) != rollout_trace.weight_version:
                 raise ValueError("in-transit weight_version mismatch")
+
+            lag = 0
             if rollout_trace.weight_version != train_ver:
-                version_mismatches.append((req_id, rollout_trace.weight_version, train_ver))
-                continue
+                if not allow_stale_versions:
+                    version_mismatches.append((req_id, rollout_trace.weight_version, train_ver))
+                    continue
+                rollout_ver_int = _parse_nonneg_int_version(rollout_trace.weight_version)
+                if rollout_ver_int is None or train_ver_int is None or rollout_ver_int > train_ver_int:
+                    version_mismatches.append((req_id, rollout_trace.weight_version, train_ver))
+                    continue
+                lag = train_ver_int - rollout_ver_int
 
             train_trace = Trace(req_id, train_ver, seq, t_lp)
-            res = compare(rollout_trace, train_trace)
+            if lag == 0:
+                res = compare(rollout_trace, train_trace)
+                pairs.append((rollout_trace, train_trace))
+            else:
+                aligned_rollout = Trace(req_id, train_ver, rollout_trace.tokens, rollout_trace.logprobs)
+                res = compare(aligned_rollout, train_trace)
             per_request[req_id] = res
-            pairs.append((rollout_trace, train_trace))
+            weight_version_lags[req_id] = lag
             positions += res.positions
             bit_diffs += res.bit_diffs
             max_abs = max(max_abs, res.max_abs)
@@ -225,6 +299,7 @@ class DualEngineAuditRecorder:
             version_mismatches=tuple(version_mismatches),
             in_transit_mutations=tuple(in_transit_mutations),
             per_request=per_request,
+            weight_version_lags=weight_version_lags,
         )
         self.reports.append(report)
         self.pairs.extend(pairs)
@@ -317,9 +392,79 @@ def make_rollout_data_postprocess_hook(
     return postprocess
 
 
+class DualEngineAuditActorMixin:
+    """Non-invasive mixin keeping ``args.kl0_training_weight_version`` synced on Megatron actors.
+
+    Leaves rollout, training math, and ``update_weights`` completely untouched while exposing
+    the live ``weight_updater.weight_version`` to ``audit_batch`` on every rank in Sync or Async
+    dual-engine runs.
+    """
+
+    def _sync_kl0_training_weight_version(self) -> str | None:
+        args = getattr(self, "args", None)
+        if args is not None and getattr(args, "rank", None) is None:
+            rank = getattr(self, "rank", None)
+            if rank is None:
+                rank = getattr(self, "_rank", None)
+            if rank is not None:
+                args.rank = int(rank)
+        updater = getattr(self, "weight_updater", None)
+        version = getattr(updater, "weight_version", None) if updater is not None else None
+        if version is not None and args is not None:
+            args.kl0_training_weight_version = str(version)
+            return str(version)
+        return getattr(args, "kl0_training_weight_version", None)
+
+    def train_actor(self, rollout_id: int, rollout_data: Any, external_data: Any = None) -> None:
+        self._sync_kl0_training_weight_version()
+        return super().train_actor(rollout_id, rollout_data, external_data=external_data)
+
+    def update_weights(self) -> Any:
+        out = super().update_weights()
+        self._sync_kl0_training_weight_version()
+        return out
+
+    def get_kl0_dual_state(self) -> dict[str, Any]:
+        version = self._sync_kl0_training_weight_version()
+        rank = getattr(self, "rank", None)
+        if rank is None:
+            rank = getattr(self, "_rank", None)
+        if rank is None:
+            rank = getattr(getattr(self, "args", None), "rank", 0)
+        peak_gib: float | None = None
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                peak_gib = round(torch.cuda.max_memory_allocated() / (1024**3), 4)
+        except ImportError:
+            pass
+        return {
+            "rank": rank,
+            "weight_version": version,
+            "peak_gib": peak_gib,
+        }
+
+
+def create_dual_engine_audit_actor_cls(base_cls: type | None = None) -> type:
+    """Create a ``MegatronTrainRayActor`` subclass with ``DualEngineAuditActorMixin``."""
+    if base_cls is None:
+        from slime.backends.megatron_utils.actor import MegatronTrainRayActor
+
+        base_cls = MegatronTrainRayActor
+
+    class DualEngineAuditTrainRayActor(DualEngineAuditActorMixin, base_cls):
+        """Slime MegatronTrainRayActor with read-only KL0 dual-engine version tracking."""
+
+    DualEngineAuditTrainRayActor.__name__ = f"KL0Dual{base_cls.__name__}"
+    return DualEngineAuditTrainRayActor
+
+
 __all__ = [
     "audit_batch",
     "capture_sample",
+    "create_dual_engine_audit_actor_cls",
+    "DualEngineAuditActorMixin",
     "DualEngineAuditError",
     "DualEngineAuditRecorder",
     "DualEngineAuditReport",
@@ -334,7 +479,12 @@ def capture_sample(args, sample, *, rollout_id=None, evaluation=False):
 
     if not evaluation:
         backend_policy(args, Backend.SGLANG)
-        save_sample(getattr(args, "kl0_trace_dir", None), rollout_id, sample)
+        save_sample(
+            getattr(args, "kl0_trace_dir", None),
+            rollout_id,
+            sample,
+            allow_cross_rollout=_is_async_dual_engine(args),
+        )
     return sample
 
 
@@ -347,8 +497,11 @@ def audit_batch(args, rollout_id, rollout_data):
     from .evidence import load_batch
 
     policy = backend_policy(args, Backend.SGLANG)
+    async_mode = _is_async_dual_engine(args)
+    if async_mode and policy is AuditPolicy.STRICT:
+        raise ValueError("async dual-engine audit requires report policy (cannot use strict)")
     directory = getattr(args, "kl0_trace_dir", None)
-    batch = load_batch(directory, rollout_id, rollout_data)
+    batch = load_batch(directory, rollout_id, rollout_data, allow_cross_rollout=async_mode)
     rank = getattr(args, "rank", None)
     if type(rank) is not int or rank < 0:
         raise ValueError("expected an explicit global training rank")
@@ -359,11 +512,21 @@ def audit_batch(args, rollout_id, rollout_data):
         training_weight_version=getattr(args, "kl0_training_weight_version", None),
         rank=rank,
         fail_on_missing=True,
+        allow_stale_versions=async_mode,
     )
     root = Path(directory) / f"rollout-{rollout_id}"
-    target = root / f"rank-{rank}.jsonl"
+    root.mkdir(parents=True, exist_ok=True)
+    summary_target = root / f"rank-{rank}.summary.json"
     with TemporaryDirectory(dir=root) as tmp:
-        os.link(recorder.write_jsonl(Path(tmp) / target.name), target)
+        summary_tmp = Path(tmp) / summary_target.name
+        summary_tmp.write_text(
+            json.dumps(report.to_summary_dict(), sort_keys=True, allow_nan=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.link(summary_tmp, summary_target)
+        if recorder.pairs:
+            target = root / f"rank-{rank}.jsonl"
+            os.link(recorder.write_jsonl(Path(tmp) / target.name), target)
     if policy is AuditPolicy.STRICT and not report.exact:
-        raise DualEngineAuditError(f"{report.bit_diffs}/{report.positions} bit differences in {target}")
+        raise DualEngineAuditError(f"{report.bit_diffs}/{report.positions} bit differences in {root / f'rank-{rank}.jsonl'}")
     return report

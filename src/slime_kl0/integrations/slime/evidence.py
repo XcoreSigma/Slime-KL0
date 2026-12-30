@@ -10,6 +10,14 @@ from ...audit import Trace, compare
 from .samples import _batch_ids, _response, _to_python_list, _version, from_sample
 
 
+def _index_path(directory, index):
+    if type(index) is not int or index < 0:
+        raise ValueError("expected non-negative sample index")
+    if not directory:
+        raise ValueError("missing shared trace directory")
+    return Path(directory) / "by-index" / f"sample-{index}.json"
+
+
 def _path(directory, rollout_id, index):
     if type(rollout_id) is not int or rollout_id < 0 or type(index) is not int or index < 0:
         raise ValueError("expected non-negative rollout and sample indices")
@@ -18,20 +26,33 @@ def _path(directory, rollout_id, index):
     return Path(directory) / f"rollout-{rollout_id}" / f"sample-{index}.json"
 
 
-def save_sample(directory, rollout_id, sample):
+def save_sample(directory, rollout_id, sample, *, allow_cross_rollout: bool = False):
     """Publish once. A job-specific directory must be visible to every worker."""
-    path = _path(directory, rollout_id, sample.index)
-    request_id = (sample.metadata or {}).get("kl0_request_id", f"r{rollout_id}-idx{sample.index}")
+    if rollout_id is None:
+        if not allow_cross_rollout:
+            raise ValueError("expected non-negative rollout and sample indices")
+        path = _index_path(directory, sample.index)
+        secondary = None
+        default_req_id = f"async-idx{sample.index}"
+    else:
+        path = _path(directory, rollout_id, sample.index)
+        secondary = _index_path(directory, sample.index) if allow_cross_rollout else None
+        default_req_id = f"r{rollout_id}-idx{sample.index}"
+
+    request_id = (sample.metadata or {}).get("kl0_request_id", default_req_id)
     trace = from_sample(sample, request_id=request_id)
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as tmp:
         json.dump(asdict(trace), tmp, allow_nan=False)
         tmp.flush()
         os.link(tmp.name, path)
+    if secondary is not None:
+        secondary.parent.mkdir(parents=True, exist_ok=True)
+        os.link(path, secondary)
     return trace
 
 
-def load_batch(directory, rollout_id, rollout_data):
+def load_batch(directory, rollout_id, rollout_data, *, allow_cross_rollout: bool = False):
     """Check actual DP row order against original tokens, logprobs and policy versions."""
     indices = rollout_data.get("sample_indices")
     if indices is None or rollout_data.get("rollout_log_probs") is None:
@@ -45,6 +66,10 @@ def load_batch(directory, rollout_id, rollout_data):
     traces = []
     for i, index in enumerate(indices):
         path = _path(directory, rollout_id, index)
+        if allow_cross_rollout and not path.is_file():
+            fallback = _index_path(directory, index)
+            if fallback.is_file():
+                path = fallback
         trace = Trace(**json.loads(path.read_text(encoding="utf-8")))
         tokens, n = _response(rollout_data, i)
         values = _to_python_list(rollout_data["rollout_log_probs"][i])

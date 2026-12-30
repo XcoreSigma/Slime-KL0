@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import importlib.util
 import logging
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -107,8 +108,12 @@ def _trace_from_payload(payload: Mapping[str, Any]) -> Trace:
 
 def _resolve_actor_rank_world(actor: Any) -> tuple[int, int, int]:
     rank = getattr(actor, "rank", None)
+    if rank is None:
+        rank = getattr(actor, "_rank", None)
     local_rank = getattr(actor, "local_rank", None)
     world_size = getattr(actor, "world_size", None)
+    if world_size is None:
+        world_size = getattr(actor, "_world_size", None)
     if (rank is None or world_size is None) and importlib.util.find_spec("torch") is not None:
         import torch.distributed as dist_mod
 
@@ -118,10 +123,31 @@ def _resolve_actor_rank_world(actor: Any) -> tuple[int, int, int]:
     args = getattr(actor, "args", None)
     if rank is None:
         rank = int(getattr(args, "rank", 0) or 0)
-    if local_rank is None:
-        local_rank = int(getattr(args, "local_rank", rank) or 0)
     if world_size is None:
-        world_size = int(getattr(args, "world_size", 1) or 1)
+        args_world = getattr(args, "world_size", None)
+        if args_world is not None:
+            world_size = int(args_world)
+        else:
+            nodes = int(getattr(args, "actor_num_nodes", 1) or 1)
+            per_node = int(getattr(args, "actor_num_gpus_per_node", 1) or 1)
+            world_size = max(1, nodes * per_node)
+    if local_rank is None:
+        args_local_rank = getattr(args, "local_rank", None)
+        if args_local_rank is not None:
+            local_rank = int(args_local_rank)
+        else:
+            env_local_rank = os.environ.get("LOCAL_RANK")
+            if env_local_rank is not None and env_local_rank.strip().isdigit():
+                local_rank = int(env_local_rank.strip())
+            else:
+                gpus_per_node = (
+                    getattr(args, "actor_num_gpus_per_node", None)
+                    or getattr(args, "num_gpus_per_node", None)
+                )
+                if gpus_per_node is not None and int(gpus_per_node) > 0:
+                    local_rank = int(rank) % int(gpus_per_node)
+                else:
+                    local_rank = int(rank)
     return int(rank), int(local_rank), int(world_size)
 
 

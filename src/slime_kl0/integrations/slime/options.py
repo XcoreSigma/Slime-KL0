@@ -18,6 +18,54 @@ def add_kl0_arguments(parser):
         choices=[p.value for p in AuditPolicy],
         help="How to handle measured drift. Defaults to strict for Megatron and report for SGLang.",
     )
+    group.add_argument(
+        "--kl0-trace-dir",
+        type=str,
+        default=None,
+        help="Job-specific shared filesystem directory for immutable rollout audit evidence.",
+    )
+    group.add_argument(
+        "--kl0-run-dir",
+        type=str,
+        default=None,
+        help="Per-job working directory for Megatron KL0 runtime caches and diagnostics.",
+    )
+    group.add_argument(
+        "--kl0-actor-registry-name",
+        type=str,
+        default=None,
+        help="Named Ray registry actor used by RolloutManager to locate shared Megatron actors.",
+    )
+    group.add_argument(
+        "--kl0-tokenizer-path",
+        type=str,
+        default=None,
+        help="Serializable HF tokenizer path resolved inside RolloutManager.",
+    )
+    group.add_argument(
+        "--kl0-reward-fn-path",
+        type=str,
+        default=None,
+        help="Serializable module.callable reward function path resolved inside RolloutManager.",
+    )
+    group.add_argument(
+        "--kl0-continuous-batching",
+        action="store_true",
+        default=False,
+        help="Enable slot-based continuous batching for the Megatron rollout backend.",
+    )
+    group.add_argument(
+        "--kl0-slot-capacity",
+        type=int,
+        default=16,
+        help="Per-rank decode slot capacity for Megatron continuous batching.",
+    )
+    group.add_argument(
+        "--kl0-allow-stale-versions",
+        action="store_true",
+        default=False,
+        help="Allow off-policy stale weight versions in dual-engine report-mode audits (fully-async rollout).",
+    )
     return parser
 
 

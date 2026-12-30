@@ -180,6 +180,45 @@ class TestRepoIntegrity(unittest.TestCase):
             self.assertIn("-m megatron_kl0.bench.e2e", parsed["ARGS"])
             self.assertIn("--deterministic-mode", parsed["ARGS"])
 
+            # Verify parameterized 8L/16L model args and 2-node 16-GPU launch wiring.
+            env_16gpu = dict(
+                base_env,
+                MEGATRON_KL0_ROOT=str(fake_engine_root),
+                RUN_DIR=str(td_path / "scale16"),
+                NUM_LAYERS="12",
+                NNODES="2",
+                NODE_RANK="1",
+                MASTER_ADDR="10.0.0.1",
+                NPROC="8",
+                GPUS="0,1,2,3,4,5,6,7",
+            )
+            out_16 = subprocess.check_output(["bash", str(script)], env=env_16gpu, text=True)
+            parsed_16 = dict(line.split("=", 1) for line in out_16.splitlines() if "=" in line)
+            self.assertIn("--nnodes=2", parsed_16["ARGS"])
+            self.assertIn("--node-rank=1", parsed_16["ARGS"])
+            self.assertIn("--nproc-per-node=8", parsed_16["ARGS"])
+            self.assertIn("--num-layers 12", parsed_16["ARGS"])
+            self.assertIn("--moe-layer-freq [0]*3+[1]*9", parsed_16["ARGS"])
+            self.assertIn("--expert-model-parallel-size 16", parsed_16["ARGS"])
+            self.assertIn("--actor-num-nodes 2", parsed_16["ARGS"])
+            self.assertIn("--actor-num-gpus-per-node 8", parsed_16["ARGS"])
+
+            kl0_script = REPO_ROOT / "scripts" / "run_kl0.sh"
+            env_kl0_8l = dict(
+                base_env,
+                MEGATRON_KL0_ROOT=str(fake_engine_root),
+                RUN_DIR=str(td_path / "kl0_8l"),
+                NUM_LAYERS="8",
+                NPROC="8",
+                GPUS="0,1,2,3,4,5,6,7",
+            )
+            out_kl0 = subprocess.check_output(["bash", str(kl0_script)], env=env_kl0_8l, text=True)
+            parsed_kl0 = dict(line.split("=", 1) for line in out_kl0.splitlines() if "=" in line)
+            self.assertIn("-m megatron_kl0.training.trainer", parsed_kl0["ARGS"])
+            self.assertIn("--num-layers 8", parsed_kl0["ARGS"])
+            self.assertIn("--moe-layer-freq [0]*3+[1]*5", parsed_kl0["ARGS"])
+            self.assertIn("--expert-model-parallel-size 8", parsed_kl0["ARGS"])
+
 
 if __name__ == "__main__":
     unittest.main()

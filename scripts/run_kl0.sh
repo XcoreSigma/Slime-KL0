@@ -4,12 +4,21 @@
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
-source "${MODEL_ARGS_FILE:-$REPO_ROOT/scripts/model_args_4l.sh}"
+source "${MODEL_ARGS_FILE:-$REPO_ROOT/scripts/model_args_glm53.sh}"
 
 : "${HF_CHECKPOINT:?Set HF_CHECKPOINT to the HF weights directory}"
 : "${PROMPT_DATA:?Set PROMPT_DATA to the prompt jsonl path}"
 : "${RUN_DIR:?Set RUN_DIR to a brand-new output directory}"
-: "${GPUS:?Set GPUS to four checked GPU indices, e.g. 4,5,6,7}"
+: "${GPUS:?Set GPUS to checked GPU indices, e.g. 0,1,2,3 or 0,1,2,3,4,5,6,7}"
+
+NNODES=${NNODES:-1}
+NODE_RANK=${NODE_RANK:-0}
+MASTER_ADDR=${MASTER_ADDR:-127.0.0.1}
+NPROC=${NPROC:-4}
+WORLD_SIZE=$((NNODES * NPROC))
+EP_SIZE=${EP_SIZE:-$WORLD_SIZE}
+GLOBAL_BATCH_SIZE=${GLOBAL_BATCH_SIZE:-$WORLD_SIZE}
+N_SAMPLES_PER_PROMPT=${N_SAMPLES_PER_PROMPT:-$WORLD_SIZE}
 
 if [[ -e "$RUN_DIR" ]]; then
   echo "Refusing to reuse existing RUN_DIR: $RUN_DIR" >&2
@@ -26,9 +35,17 @@ python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_m
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-export NCCL_ALGO=Ring NCCL_IB_DISABLE=1 NCCL_NVLS_ENABLE=0
-export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-lo}
-export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}
+export NCCL_ALGO=${NCCL_ALGO:-Ring}
+export NCCL_NVLS_ENABLE=${NCCL_NVLS_ENABLE:-0}
+if [[ "$NNODES" -gt 1 ]]; then
+  export NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-0}
+  if [[ -n "${NCCL_SOCKET_IFNAME:-}" ]]; then export NCCL_SOCKET_IFNAME; fi
+  if [[ -n "${GLOO_SOCKET_IFNAME:-}" ]]; then export GLOO_SOCKET_IFNAME; fi
+else
+  export NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-1}
+  export NCCL_SOCKET_IFNAME=${NCCL_SOCKET_IFNAME:-lo}
+  export GLOO_SOCKET_IFNAME=${GLOO_SOCKET_IFNAME:-lo}
+fi
 export NCCL_CUMEM_ENABLE=0
 export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 
@@ -53,21 +70,23 @@ export N=${N:-16}
 export AUDIT=${AUDIT:-1}
 
 torchrun \
-  --master-addr=127.0.0.1 \
+  --nnodes="$NNODES" \
+  --node-rank="$NODE_RANK" \
+  --master-addr="$MASTER_ADDR" \
   --master-port="${PORT:-39721}" \
-  --nproc-per-node="${NPROC:-4}" \
+  --nproc-per-node="$NPROC" \
   -m megatron_kl0.training.trainer "${MODEL_ARGS[@]}" \
-  --debug-train-only --actor-num-nodes 1 --actor-num-gpus-per-node "${NPROC:-4}" \
+  --debug-train-only --actor-num-nodes "$NNODES" --actor-num-gpus-per-node "$NPROC" \
   --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode raw --seed 42 \
   --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \
-  --rollout-seed 42 --num-rollout "$STEPS" --rollout-batch-size 1 --n-samples-per-prompt "${NPROC:-4}" \
-  --num-steps-per-rollout 1 --global-batch-size "${NPROC:-4}" --micro-batch-size 1 \
+  --rollout-seed 42 --num-rollout "$STEPS" --rollout-batch-size 1 --n-samples-per-prompt "$N_SAMPLES_PER_PROMPT" \
+  --num-steps-per-rollout 1 --global-batch-size "$GLOBAL_BATCH_SIZE" --micro-batch-size 1 \
   --pg-loss-type reinforce --advantage-estimator grpo --calculate-per-token-loss \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
-  --expert-model-parallel-size "${NPROC:-4}" --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall \
+  --expert-model-parallel-size "$EP_SIZE" --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall \
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
   --seq-length 8192 --max-position-embeddings 8192 --log-probs-chunk-size "$LP_CHUNK" \
   --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \
   --no-load-optim --no-load-rng --freeze-params-name-list 'model.visual.*' \
   --attention-dropout 0 --hidden-dropout 0 --bf16 --accumulate-allreduce-grads-in-fp32 \
-  --attention-softmax-in-fp32 --deterministic-mode --distributed-timeout-minutes 8
+  --attention-softmax-in-fp32 --deterministic-mode --distributed-timeout-minutes 15
