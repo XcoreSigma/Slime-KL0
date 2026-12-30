@@ -120,6 +120,61 @@ class TestFlaAutotuneCPU(unittest.TestCase):
         self.assertEqual(at_ok.configs, [c1, c2])
         self.assertEqual(at_ok.cache, {"k": c2})
 
+    def test_pin_specs_include_causal_conv1d_and_kda_gate_bwd_kernels(self):
+        names = {(s.module_name, s.attr_name) for s in PIN_SPECS}
+        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_fwd_kernel"), names)
+        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_bwd_kernel"), names)
+        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_update_kernel"), names)
+        self.assertIn(("fla.ops.kda.gate", "kda_gate_bwd_kernel"), names)
+
+        # Verify conv1d specs select the canonical (BD=64, num_warps=4) config and restore cleanly.
+        c_alt = _FakeConfig({"BD": 16}, num_warps=32)
+        c_pref = _FakeConfig({"BD": 64}, num_warps=4)
+        at_fwd = _FakeAutotuner([c_alt, c_pref], cache={("k",): c_alt})
+        at_bwd = _FakeAutotuner([c_alt, c_pref], cache={("k",): c_alt})
+        at_upd = _FakeAutotuner([c_alt, c_pref], cache={("k",): c_alt})
+        conv_mod = types.ModuleType("fla.modules.conv.triton.kernels")
+        conv_mod.causal_conv1d_fwd_kernel = _FakeHeuristics(at_fwd)
+        conv_mod.causal_conv1d_bwd_kernel = _FakeHeuristics(at_bwd)
+        conv_mod.causal_conv1d_update_kernel = _FakeHeuristics(at_upd)
+
+        # Verify kda_gate_bwd_kernel selects ({}, num_warps=4) and restores cleanly.
+        g_alt = _FakeConfig({}, num_warps=8)
+        g_pref = _FakeConfig({}, num_warps=4)
+        at_gate_bwd = _FakeAutotuner([g_alt, g_pref], cache={("g",): g_alt})
+        gate_mod = types.ModuleType("fla.ops.kda.gate")
+        gate_mod.kda_gate_bwd_kernel = _FakeHeuristics(at_gate_bwd)
+
+        target_specs = tuple(
+            s
+            for s in PIN_SPECS
+            if s.module_name == "fla.modules.conv.triton.kernels"
+            or (s.module_name == "fla.ops.kda.gate" and s.attr_name == "kda_gate_bwd_kernel")
+        )
+        with patch.dict(
+            sys.modules,
+            {
+                "fla.modules.conv.triton.kernels": conv_mod,
+                "fla.ops.kda.gate": gate_mod,
+            },
+            clear=False,
+        ):
+            pinned, restore = install_fla_autotune(target_specs)
+            self.assertEqual(len(pinned), 4)
+            self.assertEqual(at_fwd.configs, [c_pref])
+            self.assertEqual(at_bwd.configs, [c_pref])
+            self.assertEqual(at_upd.configs, [c_pref])
+            self.assertEqual(at_gate_bwd.configs, [g_pref])
+            self.assertEqual(at_bwd.cache, {})
+            self.assertEqual(at_gate_bwd.cache, {})
+            restore()
+            self.assertEqual(at_fwd.configs, [c_alt, c_pref])
+            self.assertEqual(at_bwd.configs, [c_alt, c_pref])
+            self.assertEqual(at_upd.configs, [c_alt, c_pref])
+            self.assertEqual(at_gate_bwd.configs, [g_alt, g_pref])
+            self.assertEqual(at_bwd.cache, {("k",): c_alt})
+            self.assertEqual(at_gate_bwd.cache, {("g",): g_alt})
+
     def test_install_kl0_records_and_uninstalls_fla_autotune(self):
         fake_torch = types.ModuleType("torch")
         fake_torch.backends = types.SimpleNamespace(
@@ -214,6 +269,75 @@ class TestFlaAutotuneGPU(unittest.TestCase):
 
         self.assertEqual(len(at_l2.configs), orig_l2_len)
         self.assertEqual(len(at_ng.configs), orig_ng_len)
+
+    def test_pinned_causal_conv1d_bwd_is_deterministic_and_preserves_packed_boundaries(self):
+        try:
+            import torch
+            import torch.nn.functional as F
+            import triton  # noqa: F401
+            from fla.modules import ShortConvolution
+            from fla.modules.conv.triton.kernels import (
+                causal_conv1d_bwd_kernel,
+                causal_conv1d_fwd_kernel,
+                causal_conv1d_update_kernel,
+            )
+        except ImportError:
+            self.skipTest("Requires GPU container deps (torch, triton, fla)")
+        if not torch.cuda.is_available():
+            self.skipTest("Requires CUDA GPU")
+
+        at_fwd = unwrap_autotuner(causal_conv1d_fwd_kernel)
+        at_bwd = unwrap_autotuner(causal_conv1d_bwd_kernel)
+        at_upd = unwrap_autotuner(causal_conv1d_update_kernel)
+        orig_lens = (len(at_fwd.configs), len(at_bwd.configs), len(at_upd.configs))
+        self.assertGreater(orig_lens[1], 1)
+
+        pinned, restore = install_fla_autotune(PIN_SPECS)
+        try:
+            self.assertEqual(len(at_fwd.configs), 1)
+            self.assertEqual(len(at_bwd.configs), 1)
+            self.assertEqual(len(at_upd.configs), 1)
+            self.assertIn("fla.modules.conv.triton.kernels.causal_conv1d_bwd_kernel", pinned)
+
+            torch.manual_seed(7)
+            cu_list = [0, 17, 145, 300]
+            T, D, W = cu_list[-1], 256, 4
+            cu = torch.tensor(cu_list, dtype=torch.int32, device="cuda")
+            x_base = torch.randn(1, T, D, dtype=torch.bfloat16, device="cuda")
+            dy = torch.randn(1, T, D, dtype=torch.bfloat16, device="cuda")
+            conv = ShortConvolution(D, W, bias=False, activation="silu", device="cuda", dtype=torch.bfloat16)
+
+            # Packed variable-length FP64 reference (strict isolation across cu_seqlens segments).
+            x64 = x_base.detach().double().requires_grad_(True)
+            w64 = conv.weight.detach().squeeze(1).double().requires_grad_(True)
+            segs = []
+            for bos, eos in zip(cu_list[:-1], cu_list[1:]):
+                seg = x64[0, bos:eos].transpose(0, 1).unsqueeze(0)
+                seg_out = F.silu(F.conv1d(F.pad(seg, (W - 1, 0)), w64.unsqueeze(1), groups=D))
+                segs.append(seg_out.squeeze(0).transpose(0, 1))
+            y64 = torch.cat(segs, dim=0).unsqueeze(0)
+            y64.backward(dy.detach().double())
+
+            dx_ref = None
+            dw_ref = None
+            for _ in range(5):
+                x = x_base.clone().requires_grad_(True)
+                conv.zero_grad(set_to_none=True)
+                y, _ = conv(x, cu_seqlens=cu)
+                y.backward(dy)
+                if dx_ref is None:
+                    dx_ref = x.grad.detach().clone()
+                    dw_ref = conv.weight.grad.detach().clone()
+                    self.assertLess((y.double() - y64).abs().max().item(), 5e-2)
+                    self.assertLess((dx_ref.double() - x64.grad).abs().max().item(), 5e-2)
+                    self.assertLess((dw_ref.squeeze(1).double() - w64.grad).abs().max().item(), 2e-1)
+                else:
+                    self.assertTrue(torch.equal(x.grad.view(torch.int16), dx_ref.view(torch.int16)))
+                    self.assertTrue(torch.equal(conv.weight.grad.view(torch.int16), dw_ref.view(torch.int16)))
+        finally:
+            restore()
+
+        self.assertEqual((len(at_fwd.configs), len(at_bwd.configs), len(at_upd.configs)), orig_lens)
 
 
 if __name__ == "__main__":

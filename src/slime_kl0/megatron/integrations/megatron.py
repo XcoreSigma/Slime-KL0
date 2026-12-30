@@ -65,6 +65,9 @@ class RuntimeContext:
     def optimizer_state(self) -> dict[str, Any]:
         return self._get_hasher().optimizer_state(self.optimizer)
 
+    def optimizer_param_map(self) -> dict[str, dict[str, Any]]:
+        return self._get_hasher().optimizer_param_map(self.optimizer, self.model)
+
     def save(self, filename: str, data: Any) -> Path:
         p = self.run_dir / f"{self.rank}-{filename}.json"
         tmp = p.with_suffix(".tmp")

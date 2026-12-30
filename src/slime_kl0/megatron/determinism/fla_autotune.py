@@ -20,9 +20,18 @@ Why this is required:
 
   Additionally, three KDA forward kernels (``kda_gate_chunk_cumsum_vector_kernel``,
   ``chunk_kda_fwd_kernel_intra_token_parallel``, and
-  ``chunk_kda_fwd_kernel_inter_solve_fused``) have config-dependent FP outputs;
-  pinning them to their canonical H200 winners guarantees identical outputs across
-  ranks, processes, and cold vs warm caches.
+  ``chunk_kda_fwd_kernel_inter_solve_fused``) and ``kda_gate_bwd_kernel`` have
+  config-dependent FP outputs, and ``fla.modules.conv.triton.kernels.causal_conv1d_bwd_kernel``
+  computes ``b_dw = tl.sum(b_dy * b_x, 0)`` across ``BT=64`` rows with 16 autotuned
+  ``(BD, num_warps)`` configs (``BD in [16, 32, 64, 128]``,
+  ``num_warps in [4, 8, 16, 32]``) that form 10 distinct FP32 reduction-tree
+  equivalence classes on H200. Under cold Triton caches, independent processes or
+  ranks can autotune different ``(BD, num_warps)`` configs and produce different
+  BF16-rounded ``conv1d.weight`` gradients (while ``dx`` remains invariant),
+  leading to cross-process optimizer state divergence. Pinning all three
+  ``causal_conv1d_{fwd,bwd,update}_kernel`` autotuners alongside the KDA kernels
+  guarantees bit-identical forward outputs and backward gradients across ranks,
+  processes, sequence-length ``NB`` buckets, and cold vs warm caches.
 
 Pinning each target ``Autotuner`` to a single canonical ``Config`` object:
   1. Makes ``Autotuner.run`` take the ``len(self.configs) == 1`` fast path,
@@ -88,6 +97,12 @@ PIN_SPECS: tuple[_PinSpec, ...] = (
         preferred_num_warps=2,
     ),
     _PinSpec(
+        "fla.ops.kda.gate",
+        "kda_gate_bwd_kernel",
+        (),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
         "fla.ops.kda.chunk_intra_token_parallel",
         "chunk_kda_fwd_kernel_intra_token_parallel",
         (("BH", 2),),
@@ -106,6 +121,25 @@ PIN_SPECS: tuple[_PinSpec, ...] = (
         "chunk_kda_fwd_kernel_inter_solve_fused",
         (("BK", 32),),
         preferred_num_warps=1,
+    ),
+    # FLA causal_conv1d Triton kernels (bwd has 10 distinct dw reduction classes across (BD, num_warps)).
+    _PinSpec(
+        "fla.modules.conv.triton.kernels",
+        "causal_conv1d_fwd_kernel",
+        (("BD", 64),),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.modules.conv.triton.kernels",
+        "causal_conv1d_bwd_kernel",
+        (("BD", 64),),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.modules.conv.triton.kernels",
+        "causal_conv1d_update_kernel",
+        (("BD", 64),),
+        preferred_num_warps=4,
     ),
 )
 

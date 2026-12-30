@@ -68,6 +68,8 @@ def main():
 
     initial = ctx.snapshot(m.named_parameters())
     ctx.save("initial", initial)
+    if audit:
+        ctx.save("opt_map", ctx.optimizer_param_map())
     print("WEIGHTS_VERIFIED", ctx.rank, flush=True)
 
     def make_batch(tokens, count):
@@ -158,7 +160,15 @@ def main():
         if row_stats:
             ctx.save(f"rows{i}", fixed_moe.stats)
             fixed_moe.stats.clear()
-        print("KL_TEST", ctx.rank, i, {k: v for k, v in result.items() if not isinstance(v, (list, dict))}, flush=True)
+        print(
+            "KL_TEST",
+            ctx.rank,
+            i,
+            {k: v for k, v in result.items() if not isinstance(v, (list, dict))},
+            f"train_ms={step_res.train_ms:.1f}",
+            f"peak_gib={step_res.peak_gib:.2f}",
+            flush=True,
+        )
 
     try:
         if parse_bool_env("BENCH", False):
