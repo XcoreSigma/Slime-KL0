@@ -28,7 +28,7 @@ identifies the one-based line and zero-based response index. A match covers
 the supplied sampled positions only. Full-vocabulary KL, gradient reproducibility
 and audit completeness across workers need separate checks.
 
-## Shared Megatron
+## Shared Megatron (standalone context)
 
 The shared engine is part of `slime_kl0.megatron`. It uses the actor's model
 and the existing Megatron process groups. Only the standalone entry points
@@ -51,16 +51,57 @@ Here `ctx` is an initialized `slime_kl0.megatron.integrations.megatron.RuntimeCo
 must enter the same collective calls with compatible batches. Coordinate input
 validation and failures across ranks in the caller. The fixed-length adapter
 requires TP=1, temperature 1 and unfiltered sampling. It restores model mode on
-return. The standalone benchmark also supports continuous batching.
+return.
 
 `shared_megatron` identifies the rollout provider. Within the provider,
 `ROLLOUT_BACKEND` selects `seq`, `batched_eager` or `piecewise_graph`.
 `native_train` is a training-only benchmark without sampled evidence.
 
-## SGLang and Megatron
+## Shared Megatron in slime's standard Ray loop
+
+For slime's standard Ray training loop (`slime/train.py`,
+`slime/ray/placement_group.py`, `slime/ray/rollout.py`,
+`slime/backends/megatron_utils/actor.py`), use the integration package under
+[slime_kl0.integrations.slime](../src/slime_kl0/integrations/slime/__init__.py):
+
+1. **Actor lifecycle (`create_shared_megatron_actor_cls` / `SharedMegatronActorMixin`)**:
+   Pass the generated subclass to `create_training_models(..., actor_cls=...)`.
+   On `init()`, each actor wraps its existing `self.model[0]` in a version-bound
+   `SharedMegatronSession` and installs KL0 patches once.
+   - `generate_shared_rollout(...)` always runs collective pre-flight across EP
+     ranks before entering GPU collectives, comparing `[ok, version, response_length,
+     step_shape, backend, mode]` (`step_shape` is the actual padded local batch
+     size for fixed rollout or `slot_capacity` for continuous rollout).
+   - Bound sessions reject arbitrary `weight_version` overrides. After
+     `train_actor()` completes an in-place optimizer update, the actor blocks
+     subsequent generation until `update_weights()` advances the bound version
+     across all ranks in lockstep (keeping the same `self.model[0]` instance).
+   - `sleep()` and `wake_up()` drop cached Gloo sync handles via
+     `reset_cpu_sync_group(destroy=False)` so `offload_train` process-group
+     reloads do not retain stale `WORLD` references.
+   - `close_kl0()` idempotently uninstalls KL0 patches.
+2. **Rollout hook (`make_shared_rollout_fn`)**:
+   Matches slime's `--rollout-function-path` (`generate_rollout(args, rollout_id,
+   data_source, evaluation=False)`). Uses `plan_fixed_ep_shards` (padding uneven
+   or zero-prompt EP ranks with an explicit dummy prompt and stripping dummy
+   outputs before returning traces) or `plan_continuous_ep_shards` (idle ranks
+   participate with empty queues in `rollout_continuous`). Backfills each slime
+   `Sample` via `apply_trace_to_sample` with `tokens`, `response_length`,
+   `rollout_log_probs`, `weight_versions`, `rollout_id`, `status`, and metadata.
+   On any rank failure or version skew, `RayActorCoordinator` fails fast and
+   taints the actors so collectives cannot silently desynchronize.
+3. **Pre-update audit hook (`make_shared_rollout_postprocess_hook`)**:
+   Composes with slime's `--rollout-data-postprocess-path` inside
+   `MegatronTrainRayActor.train_actor` after `compute_log_prob` and before
+   `train(...)` updates weights. Compares original `rollout_log_probs` against
+   pre-update trainer `log_probs` via `slime_kl0.audit.compare`, failing closed
+   if the expected policy version is absent or if strict mode detects any
+   `bit_diffs > 0`.
+
+## SGLang and Megatron (dual-engine audit-only)
 
 Keep the existing slime deployment, including its SGLang workers and weight
-updates. The [slime Sample adapter](../src/slime_kl0/integrations/slime.py)
+updates. The [slime Sample adapter](../src/slime_kl0/integrations/slime/samples.py)
 reads `tokens`, `response_length`, `rollout_log_probs` and `weight_versions`.
 It rejects masked responses and mixed versions. A sample without a reported
 version cannot pass this audit. For a completed, non-streaming SGLang response
@@ -72,10 +113,47 @@ from slime_kl0.backends.sglang import from_response
 rollout = from_response(response, request_id=request_id, prompt_tokens=prompt_token_ids)
 ```
 
+For live audit-only monitoring inside slime's standard dual-engine loop without
+altering rollout or training behavior, attach
+[DualEngineAuditRecorder](../src/slime_kl0/integrations/slime/dual_engine.py)
+to slime's existing hooks:
+
+- `--rollout-sample-hook-path`: `make_rollout_sample_hook(recorder)` snapshots
+  original `Sample` rollout fields before reward computation or replay.
+- `--rollout-data-postprocess-path`: `make_rollout_data_postprocess_hook(recorder,
+  strict=False)` compares pre-update trainer `log_probs` against the captured
+  rollout snapshot using an explicit `training_weight_version` (never inheriting
+  the rollout's own version label), records bit differences, version mismatches,
+  and in-transit mutations of `rollout_log_probs`, and can export JSONL pairs
+  for `slime-kl0 audit --backend sglang`.
+
 The adapter reads `meta_info.output_token_logprobs` and
 `meta_info.weight_version`. See the upstream [sample fields](https://github.com/THUDM/slime/blob/main/slime/utils/types.py)
 and [SGLang rollout](https://github.com/THUDM/slime/blob/main/slime/rollout/sglang_rollout.py).
 Check your installed version before using these adapters.
+
+## Current verification boundary (CPU only; real GPU untested)
+
+The slime/Ray integration adapters in `src/slime_kl0/integrations/slime/` and
+`src/slime_kl0/backends/shared.py` have been verified **only on CPU** using
+local unit and integration test doubles in `tests/integration/`. They have
+**not** yet been verified on a real GPU cluster. Specifically, the following
+remain untested on real hardware and must pass live GPU runs before claiming
+end-to-end production readiness:
+
+1. Live Ray cluster placement (`create_rollout_manager` / `create_training_models`)
+   with multi-rank `MegatronTrainRayActor` actors and real NCCL/Gloo EP4/EP8
+   collectives.
+2. Shared-instance Megatron rollout + `train_actor` + `update_weights` across
+   two real optimizer steps with real GLM-5.3-Flash / GLM-5.2 weights, verifying
+   `PiecewiseGraphDecoder` reuse after `MegatronTrainRayActor` updates and
+   bit-exact pre-update trainer logprob parity.
+3. Real `offload_train` (`torch_memory_saver` `sleep()`/`wake_up()` and
+   `reloadable_process_group` `WORLD` destroy/reload) interaction with installed
+   KL0 patches and cached Gloo CPU sync groups.
+4. Live dual-engine SGLang + Megatron slime runs verifying `--rollout-sample-hook-path`
+   and `--rollout-data-postprocess-path` under real SGLang weight sync and
+   `BatchBuilder` transport (`object-store` / `straw`).
 
 ## Adding another provider
 
