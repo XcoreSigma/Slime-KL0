@@ -1,12 +1,13 @@
 # KL0 for slime
 
-Compare the log probability of each sampled token with the probability Megatron
-computes during training. Use the same policy version, prompt and response on
-both sides. KL0 checks FP32 bit equality, including the sign of zero.
+KL0 adds an optional consistency check to [slime](https://github.com/THUDM/slime).
+It compares each sampled token’s rollout log probability with the value
+Megatron recomputes before the policy update. Both observations must cover
+the same policy version, prompt and response. The audit counts differences
+in the FP32 bit patterns, including the sign of zero.
 
-Slime-KL0 is an independent project for [slime](https://github.com/THUDM/slime).
-It includes its own shared Megatron execution code. The audit tools run on a CPU
-with Python 3.10 or later and have no third-party dependencies.
+You can audit an existing SGLang rollout or use a shared Megatron model
+for both rollout and training. slime manages the training loop and rewards.
 
 ## Choose a rollout backend
 
@@ -16,7 +17,7 @@ determines the engine mode automatically.
 | Backend | Engine mode | Rollout and training | Default audit policy |
 | --- | --- | --- | --- |
 | `megatron` | Single-engine | Share one Megatron model instance with no cross-engine weight transfer | `strict` |
-| `sglang` | Dual-engine | SGLang generates responses and Megatron replays them after slime synchronizes weights | `report` |
+| `sglang` | Dual-engine | Keep slime’s existing weight synchronization and compare SGLang samples with Megatron replay | `report` |
 | `vllm` | Dual-engine | Planned vLLM adapter | Unavailable |
 
 A [slime driver with KL0 enabled](docs/integration.md#selecting-a-backend-in-slime)
@@ -27,10 +28,10 @@ it and continue. Both policies require complete, aligned evidence.
 The adapters have CPU integration tests with local Ray processes and synthetic
 model outputs. GPU training through Ray and live SGLang synchronization still
 need hardware validation.
-slime retains control of the training loop, rewards and dual-engine updates.
 
 ## Try a CPU audit
 
+The offline audit needs Python 3.10 or later and no third-party packages.
 From the repository root in an activated Python environment, run
 
 ```bash
@@ -48,8 +49,8 @@ defaults. The shorter `--strict` option also selects strict mode.
 
 ## Audit an existing slime rollout
 
-Capture the sample before training recomputes probabilities. Supply the
-training-side tokens, version and log probabilities independently.
+Capture the original sample and collect the training-side tokens, version
+and log probabilities from Megatron before the optimizer step.
 
 ```python
 from slime_kl0 import Trace, compare
