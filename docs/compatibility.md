@@ -69,9 +69,14 @@ version. Preserve the original aggregate metric alongside bit differences.
 | Where do the two forward paths first diverge? | Matched requests, positions, layer coverage and first layer with nonzero maximum absolute difference |
 | Does training repeat across runs? | Initial state and per-rank, per-step gradients, updated parameters, Adam state and shard-to-parameter map |
 
-A pass in one row gives no guarantee for another. The shared
-GLM-5.3-Flash Megatron path uses a four-layer BF16 model with KDA and DSA via
-`megatron-kl0[runtime]==0.2.0`. Its graph schedule checks the layer order before
-capture. Validate the hybrid dual-engine path separately. Compare performance
-only with matched models, weights, precision, hardware, prompt and generation
-budgets. Include weight synchronization and end-to-end wall time.
+A pass in one row gives no guarantee for another. Report the training and
+inference frameworks, engine count, weight sharing and scheduling separately.
+For example, the homogeneous Megatron adapter shares a model, while the
+heterogeneous SGLang adapter synchronizes weights between engines. Compare
+only same-version samples for KL0. If none are available, report coverage
+as zero and the difference count as unavailable.
+
+Match models, weights, precision, total GPU count, prompts and generation
+budgets for performance comparisons. Include weight synchronization in wall
+time and count response tokens consumed by training. For asynchronous runs,
+report queue wait time and policy version lag separately.

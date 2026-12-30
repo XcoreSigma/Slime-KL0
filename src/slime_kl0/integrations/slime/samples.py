@@ -144,6 +144,7 @@ def apply_trace_to_sample(
     meta["kl0_request_id"] = trace.request_id
     meta["kl0_weight_version"] = trace.weight_version
     meta["kl0_backend"] = provider.value
+    meta["kl0_architecture"] = provider.architecture.value
     meta["kl0_engine_mode"] = provider.mode.value
     if stop_reason is not None:
         meta["kl0_stop_reason"] = stop_reason

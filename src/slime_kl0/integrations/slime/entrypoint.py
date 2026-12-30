@@ -172,6 +172,8 @@ def configure_kl0(args: Any) -> Callable:
         args.rollout_sample_hook_path = [_SGLANG_SAMPLE_HOOK] + [h for h in hooks if h != _SGLANG_SAMPLE_HOOK]
         args.rollout_data_postprocess_path = _SGLANG_REPLAY_HOOK
 
+    args.kl0_architecture = backend.architecture.value
+    args.kl0_engine_mode = backend.mode.value
     args.kl0_policy = policy.value
     return create_models
 

@@ -11,7 +11,7 @@ def add_kl0_arguments(parser):
         "--kl0-backend",
         required=True,
         choices=[b.value for b in Backend],
-        help="Rollout framework. Megatron uses one engine, SGLang uses two. vLLM is planned.",
+        help="Rollout framework. Megatron uses homogeneous rollout and training, SGLang uses a heterogeneous pair. vLLM is planned.",
     )
     group.add_argument(
         "--kl0-policy",

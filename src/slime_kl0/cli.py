@@ -25,6 +25,8 @@ def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: st
                 record = json.loads(line)
                 if record["backend"] != backend.value:
                     raise ValueError("backend does not match selection")
+                if "architecture" in record and record["architecture"] != backend.architecture.value:
+                    raise ValueError("training–inference architecture does not match backend")
                 if "mode" in record and record["mode"] != backend.mode.value:
                     raise ValueError("engine mode does not match backend")
                 rollout = Trace(**record["rollout"])
@@ -45,6 +47,7 @@ def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: st
         raise ValueError("audit file contains no samples")
     return {
         "backend": backend.value,
+        "architecture": backend.architecture.value,
         "mode": backend.mode.value,
         "strict": selected is AuditPolicy.STRICT,
         "policy": selected.value,
@@ -64,7 +67,7 @@ def main(argv=None) -> int:
     audit.add_argument("path", type=Path)
     audit.add_argument(
         "--backend", "--kl0-backend", choices=[b.value for b in Backend], required=True,
-        help="Rollout framework. vLLM is reserved for future support.",
+        help="Rollout framework with Megatron training. Megatron is homogeneous, SGLang heterogeneous. vLLM is planned.",
     )
     group = audit.add_mutually_exclusive_group()
     group.add_argument("--policy", "--kl0-policy", choices=[p.value for p in AuditPolicy])

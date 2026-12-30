@@ -1,5 +1,5 @@
 #!/bin/bash
-# Single-framework Megatron strict KL0 rollout + training launcher (GLM-5.3-Flash).
+# Unified Megatron rollout and training launcher (GLM-5.3-Flash).
 # Requires megatron-kl0[runtime]==0.2.0, Megatron-LM, slime, FLA, and TileLang.
 set -euo pipefail
 
@@ -49,7 +49,7 @@ fi
 export NCCL_CUMEM_ENABLE=0
 export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 
-# Recommended single-framework KL0 configuration
+# Shared Megatron model settings
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
 export CAUSAL_DIAG=${CAUSAL_DIAG:-1}
 export STABLE_IX=${STABLE_IX:-1}

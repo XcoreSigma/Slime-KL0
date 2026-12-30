@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from slime_kl0 import Backend, EngineMode
+from slime_kl0 import Architecture, Backend, EngineMode
 from slime_kl0.integrations.slime import add_kl0_arguments, configure_kl0
 from slime_kl0.integrations.slime.entrypoint import (
     SHARED_ROLLOUT_FUNCTION_PATH,
@@ -32,6 +32,9 @@ class BackendSelectionTests(unittest.TestCase):
         self.assertEqual(
             {b.value: b.mode.value for b in Backend}, {"megatron": "single", "sglang": "dual", "vllm": "dual"}
         )
+        self.assertIs(Backend.MEGATRON.architecture, Architecture.HOMOGENEOUS)
+        self.assertIs(Backend.SGLANG.architecture, Architecture.HETEROGENEOUS)
+        self.assertIs(Backend.VLLM.architecture, Architecture.HETEROGENEOUS)
         self.assertIs(Backend.MEGATRON.mode, EngineMode.SINGLE)
         self.assertIs(Backend.SGLANG.mode, EngineMode.DUAL)
         with self.assertRaisesRegex(NotImplementedError, "vLLM"):
@@ -42,6 +45,7 @@ class BackendSelectionTests(unittest.TestCase):
         self.assertIs(configure_kl0(args), create_shared_training_models)
         self.assertEqual(args.rollout_function_path, SHARED_ROLLOUT_FUNCTION_PATH)
         self.assertEqual(args.kl0_policy, "strict")
+        self.assertEqual((args.kl0_architecture, args.kl0_engine_mode), ("homogeneous", "single"))
         self.assertFalse(hasattr(args, "rollout_sample_hook_path"))
         args = arguments("--kl0-backend", "megatron", "--kl0-policy", "report")
         configure_kl0(args)
@@ -67,6 +71,7 @@ class BackendSelectionTests(unittest.TestCase):
             )
             args = arguments("--kl0-backend", "sglang", "--kl0-policy", "strict")
             configure_kl0(args)
+            self.assertEqual((args.kl0_architecture, args.kl0_engine_mode), ("heterogeneous", "dual"))
             self.assertEqual(backend_policy(args, Backend.SGLANG).value, "strict")
 
     def test_reject_conflicting_routes_without_overwriting_user_hooks(self):

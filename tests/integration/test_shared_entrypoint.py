@@ -527,6 +527,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                     reports = actor.get_kl0_state()["audit_reports"]
                     self.assertEqual([r.weight_version for r in reports], ["0", "1"])
                     self.assertTrue(all(r.exact for r in reports))
+                    self.assertTrue(all(r.architecture.value == "homogeneous" for r in reports))
                     self.assertTrue(all(r.backend == "megatron" and r.mode.value == "single" for r in reports))
 
                 # Unconditional cross-verification: EVEN IF batch carries weight_versions,

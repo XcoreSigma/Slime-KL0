@@ -13,7 +13,7 @@ from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...audit.distributed import synchronized_audit
-from ...backends import Backend, EngineMode
+from ...backends import Architecture, Backend, EngineMode
 from ...backends.megatron import (
     CollectiveSyncError,
     SharedMegatronSession,
@@ -59,6 +59,10 @@ class RolloutAuditReport:
     max_abs: float
     first_diff: tuple[str, int] | None
     per_request: dict[str, AuditResult] = field(default_factory=dict)
+
+    @property
+    def architecture(self) -> Architecture:
+        return Backend(self.backend).architecture
 
     @property
     def mode(self) -> EngineMode:
@@ -585,6 +589,8 @@ class SharedMegatronActorMixin:
             return {"active": False}
         return {
             "rank": self._kl0_ctx.rank,
+            "architecture": Backend.MEGATRON.architecture.value,
+            "mode": Backend.MEGATRON.mode.value,
             "active": session.is_active,
             "tainted": session.tainted,
             "taint_reason": session.taint_reason,

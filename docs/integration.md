@@ -6,20 +6,35 @@ checks them against a separate training observation before the next update.
 
 ## Selecting a backend in slime
 
-Register the two KL0 flags in the application's slime driver. The upstream
+Choose the rollout framework once with `--kl0-backend`. The adapter derives
+two independent properties from the current deployment.
+
+| Property | Question | Megatron rollout | SGLang rollout |
+| --- | --- | --- | --- |
+| `Backend.architecture` | Do training and inference share a model implementation? | `homogeneous` (训推同构) | `heterogeneous` (训推异构) |
+| `Backend.mode` | How many engines execute the policy? | `single` | `dual` |
+
+`configure_kl0` records these values in `args.kl0_architecture` and
+`args.kl0_engine_mode`. The same names appear in shared rollout sample metadata.
+Scheduling is separate. A synchronous SGLang rollout still uses two engines,
+even if they time-share the same GPUs. Asynchronous SGLang rollout may
+produce samples from older weights. The shared Megatron adapter requires
+synchronous execution. The audit policy only controls how to handle drift.
+
+Register the KL0 flags in the application's slime driver. The upstream
 launcher only recognizes them after the driver registers `add_kl0_arguments`.
 Configure the backend before creating the rollout manager, which copies the
 arguments into a separate process.
 
 ```python
 from slime.utils.arguments import parse_args
-from slime_kl0 import Backend, EngineMode
+from slime_kl0 import Backend
 from slime_kl0.integrations.slime import add_kl0_arguments, configure_kl0
 
 args = parse_args(add_custom_arguments=add_kl0_arguments)
 args.kl0_trace_dir = trace_directory  # private shared directory for this job
 backend = Backend(args.kl0_backend)
-if backend.mode is EngineMode.SINGLE:
+if backend is Backend.MEGATRON:
     args.kl0_actor_registry_name = job_name
     args.kl0_tokenizer_path = args.hf_checkpoint
     args.kl0_reward_fn_path = "my_project.rewards.score_sample"
@@ -48,17 +63,18 @@ whenever `--get-mismatch-metrics` is enabled. Pass both flags and leave
 pre-formatted plain-text prompts.
 
 Use `--kl0-policy strict` or `--kl0-policy report` to override the backend
-default. This changes how the job handles differences. Engine mode always
-follows the selected backend. The offline `slime-kl0 audit` command accepts
+default on synchronous jobs. The offline `slime-kl0 audit` command accepts
 the same two flags and their shorter forms `--backend` and `--policy`.
 
 ## Audit contract
 
 Each line in [the Megatron example](../examples/megatron.jsonl) contains a
 `backend` and two independently collected objects, `rollout` and `training`.
-Use `megatron` or `sglang` for the backend. The audit reports `mode` as
-`single` or `dual`, respectively. An optional input `mode` must agree with
-the selected backend.
+Use `megatron` or `sglang` for the backend. The CLI and SGLang rank summaries
+include `architecture` and `mode`. Both fields are optional on input so older
+JSONL files still work. If present, each must match the selected backend.
+For example, an SGLang trace has `"architecture": "heterogeneous"` and
+`"mode": "dual"` even when the two scores match exactly.
 
 | Field on each object | Meaning |
 | --- | --- |
@@ -81,7 +97,7 @@ and audit completeness across workers need separate checks.
 
 ## Shared Megatron context
 
-The shared Megatron backend delegates model patching and generation to
+In the homogeneous architecture, the shared Megatron backend delegates model patching and generation to
 `megatron-kl0[runtime]==0.2.0` through its top-level API
 (`KL0Config`, `RuntimeContext`, `KL0Engine`, `RolloutRequest`,
 `make_request_seed`, `reset_cpu_sync_group`). It reuses the actor's model and
@@ -171,6 +187,9 @@ Discard the affected actor group after a collective failure.
 
 ## SGLang and Megatron
 
+This heterogeneous architecture pairs a separate SGLang inference engine
+with the Megatron trainer. Co-location changes GPU placement only.
+
 Keep slime's existing serving, weight updates and rewards. Set
 `--get-mismatch-metrics` and
 `--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
@@ -231,9 +250,11 @@ For in-process experiments, the recorder and hook factories can share one
 
 The optional local Ray test passes synthetic samples between real processes
 and checks reordered replay on two actors. A two-process Gloo test checks
-failure propagation. The model and optimizer tests use doubles. Hardware validation of the Megatron
-engine is separate from multi-rank Ray training, live SGLang synchronization
-and the [upstream GLM-5.2 tests](compatibility.md).
+failure propagation. The model and optimizer unit tests use doubles. A separate
+four-H200 run exercised the synchronous slime Ray loop with a shared
+four-layer GLM-5.3-Flash model and two GRPO updates. Live SGLang weight
+synchronization and the [upstream GLM-5.2 tests](compatibility.md) require
+their own evidence.
 
 ## Adding another provider
 

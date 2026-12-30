@@ -13,7 +13,7 @@ from ...audit import AuditResult, Trace, compare
 
 _FP32 = Struct("!f")
 from ...audit.distributed import synchronized_audit
-from ...backends import Backend, EngineMode
+from ...backends import Architecture, Backend, EngineMode
 from ...backends.sglang import from_response as sglang_from_response
 from ...config import AuditPolicy
 from .options import backend_policy
@@ -47,6 +47,10 @@ class DualEngineAuditReport:
     stale_max_abs: float | None = None
     stale_first_diff: tuple[str, int] | None = None
     stale_per_request: dict[str, AuditResult] = field(default_factory=dict)
+
+    @property
+    def architecture(self) -> Architecture:
+        return Backend(self.backend).architecture
 
     @property
     def mode(self) -> EngineMode:
@@ -110,6 +114,7 @@ class DualEngineAuditReport:
             "rollout_id": self.rollout_id,
             "rank": self.rank,
             "backend": self.backend,
+            "architecture": self.architecture.value,
             "mode": self.mode.value,
             "weight_version": self.weight_version,
             "compared_requests": self.compared_requests,
@@ -415,10 +420,13 @@ class DualEngineAuditRecorder:
         ):
             raise DualEngineAuditError("cannot export incomplete or corrupted audit evidence")
         target = Path(path)
+        backend = Backend(self.backend)
         lines = [
             json.dumps(
                 {
                     "backend": self.backend,
+                    "architecture": backend.architecture.value,
+                    "mode": backend.mode.value,
                     "rollout": _trace_to_dict(rollout_trace),
                     "training": _trace_to_dict(train_trace),
                 },

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "slime-kl0"
 version = "0.1.0.dev0"
-description = "Sampled-token consistency audits and shared Megatron rollout adapters for slime"
+description = "Training–inference consistency audits for homogeneous and heterogeneous rollout in slime"
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]

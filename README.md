@@ -1,24 +1,29 @@
 # KL0 for slime
 
-KL0 adds an optional consistency check to [slime](https://github.com/THUDM/slime).
-It compares each sampled token’s rollout log probability with the value
-Megatron recomputes before the policy update. Both observations must cover
-the same policy version, prompt and response. The audit counts differences
-in the FP32 bit patterns, including the sign of zero.
+**Bit-exact training–inference consistency for [slime](https://github.com/THUDM/slime)**
 
-You can audit an existing SGLang rollout or use a shared Megatron model
-for both rollout and training. slime manages the training loop and rewards.
+Slime-KL0 checks whether Megatron reproduces the rollout engine’s log
+probability for every sampled token. Before each policy update, it compares
+the FP32 bits of both scores for the same policy version, prompt and response.
+slime keeps control of rewards and training.
 
 ## Choose a rollout backend
 
-Megatron handles training in both architectures. The rollout backend
-determines the engine mode automatically.
+Megatron trains the policy in both architectures. Choose `megatron` to share
+the training model during rollout, or `sglang` to audit an existing serving
+engine while keeping slime’s weight synchronization.
 
-| Backend | Engine mode | Rollout and training | Default audit policy |
+| Training and inference | Rollout backend | Current deployment | Default audit |
 | --- | --- | --- | --- |
-| `megatron` | Single-engine | Share one Megatron model instance with no cross-engine weight transfer | `strict` |
-| `sglang` | Dual-engine | Keep slime’s existing weight synchronization and compare SGLang samples with Megatron replay | `report` |
-| `vllm` | Dual-engine | Planned vLLM adapter | Unavailable |
+| Homogeneous (训推同构) | `megatron` | One shared Megatron instance, no weight transfer | `strict` |
+| Heterogeneous (训推异构) | `sglang` | Separate Megatron and SGLang engines | `report` |
+| Heterogeneous (planned) | `vllm` | Separate Megatron and vLLM engines | Unavailable |
+
+Architecture describes which model implementations run training and inference.
+Engine mode describes how many engines run them. For example, two Megatron
+replicas could be homogeneous while using two engines. The current Megatron
+adapter shares one instance. Both architectures need measurements to establish
+bit-exact agreement.
 
 A [slime driver with KL0 enabled](docs/integration.md#selecting-a-backend-in-slime)
 accepts `--kl0-backend megatron` or `--kl0-backend sglang`. Add
@@ -28,9 +33,10 @@ When enabling `--get-mismatch-metrics` with slime's `parse_args`, also pass
 `--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
 and leave `--use-tis` disabled.
 
-The adapters have CPU integration tests with local Ray processes and synthetic
-model outputs. GPU training through Ray and live SGLang synchronization still
-need hardware validation.
+In a synchronous slime Ray run on four H200 GPUs, a four-layer GLM-5.3-Flash
+model matched at all 128 sampled positions across two GRPO updates. For
+[asynchronous SGLang audits](docs/integration.md#sglang-and-megatron),
+the report separates stale samples from same-version comparisons.
 
 ## Try a CPU audit
 
@@ -71,10 +77,10 @@ for versioning, engine lifecycle and token alignment. The
 [slime compatibility guide](docs/compatibility.md) explains how to retain
 upstream checks and use `slime-kl0 layerwise` to locate a mismatch.
 
-## Exercise the shared model
+## Try unified training and inference with Megatron
 
-The `megatron` rollout backend uses the optional `megatron-kl0[runtime]==0.2.0`
-engine package alongside a compatible slime and Megatron-LM environment with
+The `megatron` rollout backend uses the optional [Megatron-KL0](https://github.com/XcoreSigma/Megatron-KL0)
+package (`megatron-kl0[runtime]==0.2.0`) alongside a compatible slime and Megatron-LM environment with
 PyTorch, Triton, Transformer Engine, FLA, TileLang and the GLM-5.3-Flash model
 plugin. Install `megatron-kl0[runtime]==0.2.0` from a local checkout or wheel
 (it is not yet published to PyPI), then install `slime-kl0[megatron]` or pass
@@ -83,7 +89,7 @@ Use four available H200 GPUs, a four-layer GLM-5.3-Flash checkpoint and a new
 output directory.
 
 ```bash
-python -m pip install -e /path/to/Megatron-KL0'[runtime]' -e .
+python -m pip install -e '/path/to/Megatron-KL0[runtime]' -e '.[megatron]'
 SLIME_ROOT=/path/to/slime MEGATRON_ROOT=/path/to/Megatron-LM \
 GPUS=0,1,2,3 HF_CHECKPOINT=/path/to/checkpoint \
 PROMPT_DATA=/path/to/prompts.jsonl RUN_DIR=/path/to/new-run \

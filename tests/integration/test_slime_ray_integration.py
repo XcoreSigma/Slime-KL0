@@ -262,6 +262,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
         self.assertIsNone(sample.rollout_id)
         self.assertEqual(sample.metadata["kl0_rollout_id"], 2)
         self.assertEqual(sample.metadata["kl0_backend"], "megatron")
+        self.assertEqual(sample.metadata["kl0_architecture"], "homogeneous")
         self.assertEqual(sample.metadata["kl0_engine_mode"], "single")
         self.assertEqual(sample.status, _FakeSample.Status.COMPLETED)
         self.assertEqual(sample.response, "tok:[20, 21]")
@@ -626,6 +627,7 @@ class TestDualEngineAuditOnlyHooks(unittest.TestCase):
         self.assertEqual(json.dumps(rollout_data, sort_keys=True), snapshot_before)
         self.assertEqual(len(recorder.reports), 1)
         rep = recorder.reports[0]
+        self.assertEqual(rep.to_summary_dict()["architecture"], "heterogeneous")
         self.assertEqual((rep.backend, rep.mode.value), ("sglang", "dual"))
         self.assertEqual((rep.compared_requests, rep.positions, rep.bit_diffs), (2, 4, 1))
         self.assertAlmostEqual(rep.max_abs, 0.125)
@@ -635,6 +637,8 @@ class TestDualEngineAuditOnlyHooks(unittest.TestCase):
         # Exported JSONL is directly accepted by `slime-kl0 audit --backend sglang`.
         with TemporaryDirectory() as tmp:
             jsonl_path = recorder.write_jsonl(Path(tmp) / "dual.jsonl")
+            for line in jsonl_path.read_text().splitlines():
+                self.assertEqual(json.loads(line)["architecture"], "heterogeneous")
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
                 code = cli_main(["audit", str(jsonl_path), "--backend", "sglang"])

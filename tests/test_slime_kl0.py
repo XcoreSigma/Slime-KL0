@@ -84,8 +84,10 @@ class TestAudit(unittest.TestCase):
         examples = ROOT / "examples"
         code, report = self.invoke(examples / "megatron.jsonl", "megatron")
         self.assertEqual((code, report["positions"], report["exact"], report["strict"]), (0, 3, True, True))
+        self.assertEqual(report["architecture"], "homogeneous")
         self.assertEqual((report["backend"], report["mode"]), ("megatron", "single"))
         code, report = self.invoke(examples / "sglang.jsonl", "sglang")
+        self.assertEqual(report["architecture"], "heterogeneous")
         self.assertEqual((report["backend"], report["mode"]), ("sglang", "dual"))
         self.assertEqual((code, report["bit_diffs"], report["max_abs"]), (0, 1, 0.125))
         self.assertEqual(self.invoke(examples / "sglang.jsonl", "sglang", "--strict")[0], 1)
@@ -105,6 +107,15 @@ class TestAudit(unittest.TestCase):
             wrong = Path(tmp) / "mode.jsonl"
             wrong.write_text(json.dumps(dict(json.loads(path.read_text()), mode="single")))
             self.assertEqual(self.invoke(wrong, "sglang", "--policy", "report"), (2, None))
+
+    def test_architecture_is_optional_but_must_match(self):
+        record = json.loads((ROOT / "examples/sglang.jsonl").read_text())
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "trace.jsonl"
+            for label in ("heterogeneous", "homogeneous", None):
+                path.write_text(json.dumps(dict(record, architecture=label, mode="dual")))
+                code, _ = self.invoke(path, "sglang")
+                self.assertEqual(code, 0 if label == "heterogeneous" else 2)
 
     def test_fail_closed(self):
         line = (ROOT / "examples/sglang.jsonl").read_text().replace('"sglang"', '"megatron"')
