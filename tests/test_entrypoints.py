@@ -335,8 +335,26 @@ class TestE2EAndRuntimeHelpers(unittest.TestCase):
             )
             torchrun_stub.chmod(0o755)
 
+            fake_engine_root = td_path / "megatron_kl0_stub"
+            stub_pkg = fake_engine_root / "src" / "megatron_kl0"
+            stub_pkg.mkdir(parents=True)
+            (stub_pkg / "__init__.py").write_text(
+                '__version__ = "0.2.0"\n'
+                "class KL0Config: pass\n"
+                "class RuntimeContext: pass\n"
+                "class RolloutRequest: pass\n"
+                "class KL0Engine:\n"
+                "    def open(self): pass\n"
+                "    def close(self): pass\n"
+                "    def generate(self, *a, **kw): pass\n"
+                "    def generate_continuous(self, *a, **kw): pass\n"
+                "def make_request_seed(*a, **kw): return 0\n"
+                "def reset_cpu_sync_group(*a, **kw): pass\n"
+            )
+
             base_env = {
                 "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "MEGATRON_KL0_ROOT": str(fake_engine_root),
                 "HF_CHECKPOINT": str(td_path / "hf"),
                 "PROMPT_DATA": str(td_path / "prompts.jsonl"),
                 "GPUS": "0,1,2,3",

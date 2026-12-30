@@ -7,12 +7,18 @@ from dataclasses import dataclass, field
 import importlib.util
 import logging
 from pathlib import Path
+import sys
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...audit.distributed import synchronized_audit
 from ...backends import Backend, EngineMode
-from ...backends.megatron import CollectiveSyncError, SharedMegatronSession, coordinate_preflight
+from ...backends.megatron import (
+    CollectiveSyncError,
+    SharedMegatronSession,
+    coordinate_preflight,
+    load_megatron_kl0,
+)
 from ...config import AuditPolicy
 from .evidence import load_batch, save_sample
 from .options import backend_policy
@@ -62,13 +68,19 @@ class RolloutAuditReport:
         return self.bit_diffs == 0
 
 
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return importlib.util.find_spec(name) is not None
+
+
 def _make_rollout_fn_output(samples: list[Any], metrics: dict[str, int | float] | None = None) -> Any:
     """Construct upstream ``RolloutFnTrainOutput`` when ``slime`` is installed.
 
     Never swallows real import/runtime failures from an installed ``slime`` package; falls back
     only when ``slime`` is genuinely absent in a CPU-only test environment.
     """
-    if importlib.util.find_spec("slime") is not None:
+    if _module_available("slime") or importlib.util.find_spec("slime") is not None:
         from slime.rollout.base_types import RolloutFnTrainOutput
 
         return RolloutFnTrainOutput(samples=samples, metrics=metrics)
@@ -157,7 +169,7 @@ def build_runtime_context_from_actor(
     Reuses the actor's existing ``self.model[0]``, ``self.optimizer``, ``self.opt_param_scheduler``,
     and process groups without initializing a second model or distributed group.
     """
-    from slime_kl0.megatron.integrations.megatron import RuntimeContext
+    RuntimeContext = load_megatron_kl0().RuntimeContext
 
     models = getattr(actor, "model", None)
     if isinstance(models, (list, tuple)):
@@ -181,7 +193,7 @@ def build_runtime_context_from_actor(
         or f"/tmp/slime_kl0_actor_{rank}"
     )
 
-    slime_installed = importlib.util.find_spec("slime") is not None
+    slime_installed = _module_available("slime") or importlib.util.find_spec("slime") is not None
     sm = sm_module
     if sm is None and slime_installed:
         from slime.backends.megatron_utils import model as slime_model_mod
@@ -334,12 +346,10 @@ class SharedMegatronActorMixin:
     """
 
     def _build_kl0_config(self, args: Any) -> Any:
-        from slime_kl0.megatron import KL0Config
-
         cfg = getattr(args, "kl0_config", None)
         if cfg is not None:
             return cfg
-        return KL0Config.from_env()
+        return load_megatron_kl0().KL0Config.from_env()
 
     def _build_kl0_runtime_context(self) -> Any:
         return build_runtime_context_from_actor(self)
@@ -656,7 +666,7 @@ def make_shared_rollout_fn(
         prompts = [extract_prompt_tokens(s, tokenizer=tokenizer) for s in samples]
 
         if continuous:
-            from slime_kl0.megatron.rollout.continuous import make_request_seed
+            make_request_seed = load_megatron_kl0().make_request_seed
 
             budgets = [int(getattr(s, "max_new_tokens", None) or resp_len) for s in samples]
             seeds = [make_request_seed(seed_base, int(rollout_id), idx) for idx in range(len(samples))]

@@ -21,18 +21,31 @@ args.kl0_trace_dir = trace_directory  # private shared directory for this job
 backend = Backend(args.kl0_backend)
 if backend.mode is EngineMode.SINGLE:
     args.kl0_actor_registry_name = job_name
-    args.kl0_tokenizer = tokenizer
-    args.kl0_reward_fn = reward_fn
+    args.kl0_tokenizer_path = args.hf_checkpoint
+    args.kl0_reward_fn_path = "my_project.rewards.score_sample"
 create_models = configure_kl0(args)
 ```
 
-The application supplies the directory, job name, tokenizer and reward function.
+The application supplies the directory, job name and serializable paths for the
+tokenizer and reward function (`args.kl0_tokenizer_path` and
+`args.kl0_reward_fn_path`). Passing string paths instead of live Python objects
+keeps `args` equal across cross-process `deepcopy` checks in slime's
+`slime/ray/serving.py` `validate_attachment`. In-process local doubles can still
+set `args.kl0_tokenizer` and `args.kl0_reward_fn` directly.
 Keep the driver's placement and manager setup. At the existing model creation
 call, use `actor_model, critic_model = create_models(args, pgs, rollout_manager)`.
-For `--kl0-backend megatron` this selects the shared actor subclass. For
-`--kl0-backend sglang` it preserves slime's training factory and attaches
-the capture and replay hooks. The adapter rejects conflicting custom hooks.
+For `--kl0-backend megatron` this selects the shared actor subclass (requiring
+`megatron-kl0[runtime]==0.2.0`). For `--kl0-backend sglang` it preserves
+slime's training factory and attaches the capture and replay hooks without
+requiring `megatron-kl0`. The adapter rejects conflicting custom hooks.
 See the backend-specific requirements below.
+
+In upstream slime (`d07f0eb1` and compatible images), `parse_args` requires
+`--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
+whenever `--get-mismatch-metrics` is enabled. Pass both flags and leave
+`--use-tis` disabled. For datasets with chat-message prompts such as DAPO
+(`list[dict]` messages), also pass `--apply-chat-template` or provide
+pre-formatted plain-text prompts.
 
 Use `--kl0-policy strict` or `--kl0-policy report` to override the backend
 default. This changes how the job handles differences. Engine mode always
@@ -66,17 +79,19 @@ identifies the one-based line and zero-based response index. A match covers
 the supplied sampled positions only. Full-vocabulary KL, gradient reproducibility
 and audit completeness across workers need separate checks.
 
-## Shared Megatron (standalone context)
+## Shared Megatron context
 
-The shared engine is part of `slime_kl0.megatron`. It uses the actor's model
-and the existing Megatron process groups. Only the standalone entry points
-initialize their own distributed runtime. Keep the patch context active across
+The shared Megatron backend delegates model patching and generation to
+`megatron-kl0[runtime]==0.2.0` through its top-level API
+(`KL0Config`, `RuntimeContext`, `KL0Engine`, `RolloutRequest`,
+`make_request_seed`, `reset_cpu_sync_group`). It reuses the actor's model and
+existing Megatron process groups. Keep the patch context active across
 generation, training replay and optimizer steps. Enter it once per actor,
 without a second installation on the same model.
 
 ```python
+from megatron_kl0 import KL0Config
 from slime_kl0.backends.megatron import shared_megatron
-from slime_kl0.megatron import KL0Config
 
 with shared_megatron(ctx, KL0Config.from_env()) as generate:
     traces = generate(local_prompts, weight_version=version, response_length=16, seed=rank_seed)
@@ -84,7 +99,9 @@ with shared_megatron(ctx, KL0Config.from_env()) as generate:
     # Compare independently captured training traces before the optimizer update.
 ```
 
-Here `ctx` is an initialized `slime_kl0.megatron.integrations.megatron.RuntimeContext`.
+Here `ctx` is an initialized `megatron_kl0.RuntimeContext`. If `megatron-kl0`
+is missing or does not match `0.2.0`, opening the shared Megatron backend fails
+explicitly with an `ImportError`.
 `local_prompts` maps request IDs to prompt token IDs. All expert-parallel ranks
 must enter the same collective calls with compatible batches. Coordinate input
 validation and failures across ranks in the caller. The fixed-length adapter
@@ -92,8 +109,9 @@ requires TP=1, temperature 1 and unfiltered sampling. It restores model mode on
 return.
 
 `shared_megatron()` manages the shared instance for the `megatron` backend.
-Within Megatron, `ROLLOUT_BACKEND` selects `seq`, `batched_eager` or `piecewise_graph`.
-`native_train` is a training-only benchmark without sampled evidence.
+Within `megatron-kl0`, `ROLLOUT_BACKEND` selects `seq`, `batched_eager` or
+`piecewise_graph`. `native_train` is a training-only benchmark without sampled
+evidence.
 
 ## Passing evidence between processes
 
@@ -110,8 +128,10 @@ publishes one record per rollout and sample index. Training workers join on
 those keys and verify full token sequences, response lengths and original
 FP32 scores before comparing replay. Duplicate publication fails. Use complete
 responses with all-one loss masks. Keep a manifest of all expected ranks and
-samples to check global coverage. Enable `--get-mismatch-metrics` so slime
-computes independent actor scores before the optimizer step. Every synchronous actor rank must enter the pre-update hook once with
+samples to check global coverage. Enable `--get-mismatch-metrics` together with
+`--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
+(leaving `--use-tis` disabled) so slime computes independent actor scores before
+the optimizer step. Every synchronous actor rank must enter the pre-update hook once with
 complete responses. A missing or corrupt record on one rank blocks training
 on its peers. Process loss still requires launcher timeouts and teardown.
 Keep `Sample.rollout_id` for slime's per-execution loss grouping. The training
@@ -120,13 +140,22 @@ iteration is stored separately in `sample.metadata["kl0_rollout_id"]`.
 ## Shared Megatron with Ray
 
 Use the [driver adapter](../src/slime_kl0/integrations/slime/entrypoint.py)
-with slime's synchronous, actor-only training loop. Set
-`--rollout-num-gpus 0`, `--no-offload-train`, `--no-offload-rollout` and
-`--get-mismatch-metrics`. Use object-store transport and TP, PP and CP of one.
+with slime's synchronous, actor-only training loop and `megatron-kl0[runtime]==0.2.0`.
+Set `--rollout-num-gpus 0`, `--no-offload-train`, `--no-offload-rollout`,
+`--get-mismatch-metrics` and
+`--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
+(without `--use-tis`). Use object-store transport and TP, PP and CP of one.
 Leave evaluation, release-train and asynchronous rollout disabled.
 
-Use a unique actor registry name per job, a tokenizer for text prompts
-and a synchronous reward function that accepts `(args, sample)`.
+Configure a unique `args.kl0_actor_registry_name` per job before calling
+`create_rollout_manager(args, ...)`, set `args.kl0_tokenizer_path` for text
+prompts (loaded inside the rollout process via
+`slime.utils.processing_utils.load_tokenizer` or
+`transformers.AutoTokenizer.from_pretrained`), and set
+`args.kl0_reward_fn_path` to a module-level synchronous reward function
+accepting `(args, sample)` (loaded via `slime.utils.misc.load_function`).
+For chat-message datasets such as DAPO (`list[dict]` messages), pass
+`--apply-chat-template` or convert prompts to plain text.
 The shared training factory binds the actor group and installs the
 pre-update audit. Leave
 `rollout_data_postprocess_path` unset for this built-in audit. Keep slime's
@@ -143,12 +172,15 @@ Discard the affected actor group after a collective failure.
 ## SGLang and Megatron
 
 Keep slime's existing serving, weight updates and rewards. Set
-`--get-mismatch-metrics` for independent replay. The driver above registers
+`--get-mismatch-metrics` and
+`--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
+(without `--use-tis`) for independent replay. The driver above registers
 both hooks automatically. To wire them manually in an existing driver,
 use the following slime options.
 
 ```text
 --get-mismatch-metrics
+--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function
 --rollout-sample-hook-path slime_kl0.integrations.slime.dual_engine.capture_sample
 --rollout-data-postprocess-path slime_kl0.integrations.slime.dual_engine.audit_batch
 ```
@@ -180,7 +212,7 @@ For in-process experiments, the recorder and hook factories can share one
 
 The optional local Ray test passes synthetic samples between real processes
 and checks reordered replay on two actors. A two-process Gloo test checks
-failure propagation. The model and optimizer tests use doubles. Hardware validation of the standalone
+failure propagation. The model and optimizer tests use doubles. Hardware validation of the Megatron
 engine is separate from multi-rank Ray training, live SGLang synchronization
 and the [upstream GLM-5.2 tests](compatibility.md).
 

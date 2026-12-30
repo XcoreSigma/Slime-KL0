@@ -20,7 +20,10 @@ This module provides:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import importlib
+import importlib.util
 from pathlib import Path
+import sys
 from typing import Any
 
 from ...backends import Backend, EngineMode
@@ -42,6 +45,75 @@ _SGLANG_REPLAY_HOOK = "slime_kl0.integrations.slime.dual_engine.audit_batch"
 _LOCAL_ACTOR_REGISTRIES: dict[tuple[str, str], tuple[Any, ...]] = {}
 # Strong references to Ray named registry actor handles kept alive until ``unbind_shared_actors()``.
 _RAY_REGISTRY_HANDLES: dict[tuple[str, str], Any] = {}
+# Per-process cache for tokenizers resolved from serializable ``args.kl0_tokenizer_path``.
+_TOKENIZER_CACHE: dict[tuple[str, bool], Any] = {}
+
+
+def _module_available(name: str) -> bool:
+    if name in sys.modules:
+        return sys.modules[name] is not None
+    return importlib.util.find_spec(name) is not None
+
+
+def _resolve_tokenizer(args: Any) -> Any:
+    tokenizer = getattr(args, "kl0_tokenizer", None)
+    tokenizer_path = getattr(args, "kl0_tokenizer_path", None)
+    if tokenizer is not None and tokenizer_path is not None:
+        raise ValueError("set either args.kl0_tokenizer_path or args.kl0_tokenizer, not both")
+    if tokenizer is not None:
+        return tokenizer
+    if tokenizer_path is None:
+        return None
+    if not isinstance(tokenizer_path, str) or not tokenizer_path.strip():
+        raise ValueError("args.kl0_tokenizer_path must be a non-empty string")
+    trust_remote_code = bool(getattr(args, "trust_remote_code", True))
+    cache_key = (tokenizer_path, trust_remote_code)
+    if cache_key in _TOKENIZER_CACHE:
+        return _TOKENIZER_CACHE[cache_key]
+
+    if "slime.utils.processing_utils" in sys.modules or _module_available("slime"):
+        from slime.utils.processing_utils import load_tokenizer
+
+        loaded = load_tokenizer(tokenizer_path, trust_remote_code=trust_remote_code)
+    elif _module_available("transformers"):
+        from transformers import AutoTokenizer
+
+        loaded = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=trust_remote_code)
+    else:
+        raise ImportError(
+            "loading args.kl0_tokenizer_path requires slime.utils.processing_utils.load_tokenizer "
+            "or transformers.AutoTokenizer"
+        )
+    _TOKENIZER_CACHE[cache_key] = loaded
+    return loaded
+
+
+def _resolve_reward_fn(args: Any) -> Callable[[Any, Any], float] | None:
+    reward_fn = getattr(args, "kl0_reward_fn", None)
+    reward_fn_path = getattr(args, "kl0_reward_fn_path", None)
+    if reward_fn is not None and reward_fn_path is not None:
+        raise ValueError("set either args.kl0_reward_fn_path or args.kl0_reward_fn, not both")
+    if reward_fn is not None:
+        if not callable(reward_fn):
+            raise TypeError("args.kl0_reward_fn must be callable")
+        return reward_fn
+    if reward_fn_path is None:
+        return None
+    if not isinstance(reward_fn_path, str) or not reward_fn_path.strip():
+        raise ValueError("args.kl0_reward_fn_path must be a non-empty string")
+
+    if "slime.utils.misc" in sys.modules or _module_available("slime"):
+        from slime.utils.misc import load_function
+
+        loaded = load_function(reward_fn_path)
+    else:
+        if "." not in reward_fn_path:
+            raise ValueError(f"invalid callable path for args.kl0_reward_fn_path: {reward_fn_path!r}")
+        module_name, attr_name = reward_fn_path.rsplit(".", 1)
+        loaded = getattr(importlib.import_module(module_name), attr_name)
+    if not callable(loaded):
+        raise TypeError(f"args.kl0_reward_fn_path {reward_fn_path!r} did not resolve to a callable")
+    return loaded
 
 
 def configure_kl0(args: Any) -> Callable:
@@ -134,6 +206,17 @@ def validate_shared_ray_args(
         raise ValueError("shared Megatron KL0 requires unfiltered sampling")
     if getattr(args, "update_weight_transport", None) == "disk":
         raise ValueError("shared actors update in place and cannot reload rollout weights from disk")
+
+    if getattr(args, "kl0_tokenizer", None) is not None and getattr(args, "kl0_tokenizer_path", None) is not None:
+        raise ValueError("set either args.kl0_tokenizer_path or args.kl0_tokenizer, not both")
+    tok_path = getattr(args, "kl0_tokenizer_path", None)
+    if tok_path is not None and (not isinstance(tok_path, str) or not tok_path.strip()):
+        raise ValueError("args.kl0_tokenizer_path must be a non-empty string")
+    if getattr(args, "kl0_reward_fn", None) is not None and getattr(args, "kl0_reward_fn_path", None) is not None:
+        raise ValueError("set either args.kl0_reward_fn_path or args.kl0_reward_fn, not both")
+    rf_path = getattr(args, "kl0_reward_fn_path", None)
+    if rf_path is not None and (not isinstance(rf_path, str) or not rf_path.strip()):
+        raise ValueError("args.kl0_reward_fn_path must be a non-empty string")
 
     if require_rollout_function_path:
         fn_path = getattr(args, "rollout_function_path", None)
@@ -351,8 +434,8 @@ def generate_shared_rollout(
     slot_capacity = int(getattr(args, "kl0_slot_capacity", 16))
     eos_ids = getattr(args, "kl0_eos_token_ids", ()) or ()
     seed_base = int(getattr(args, "seed", 0) or 0)
-    tokenizer = getattr(args, "kl0_tokenizer", None)
-    reward_fn = getattr(args, "kl0_reward_fn", None)
+    tokenizer = _resolve_tokenizer(args)
+    reward_fn = _resolve_reward_fn(args)
     trace_dir = Path(str(args.kl0_trace_dir))
 
     rollout_fn = make_shared_rollout_fn(

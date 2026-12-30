@@ -6,14 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
 import importlib.util
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...audit import Trace
+from .engine import load_megatron_kl0
 
 if TYPE_CHECKING:
-    from slime_kl0.megatron import KL0Config
-    from slime_kl0.megatron.integrations.megatron import RuntimeContext
+    from megatron_kl0 import KL0Config, RuntimeContext
 
 _SUPPORTED_SHARED_BACKENDS = ("seq", "batched_eager", "piecewise_graph")
 _BACKEND_CODES = {name: idx + 1 for idx, name in enumerate(_SUPPORTED_SHARED_BACKENDS)}
@@ -150,10 +149,12 @@ class SharedMegatronSession:
         collective_min_max: Callable[[Sequence[int]], tuple[list[int], list[int]]] | None = None,
     ) -> None:
         _validate_shared_context(ctx, config)
+        self._api = load_megatron_kl0()
         self.ctx = ctx
         self.config = config
         self._model = ctx.model
         self._collective_min_max = collective_min_max
+        self._engine: Any = None
         self._report: Any = None
         self._active = False
         self._tainted = False
@@ -190,18 +191,14 @@ class SharedMegatronSession:
         return id(self._model)
 
     def open(self) -> "SharedMegatronSession":
-        """Install KL0 patches once on ``ctx.model``."""
+        """Install KL0 patches once on ``ctx.model`` via ``megatron_kl0.KL0Engine``."""
         if self._active:
             raise RuntimeError("shared session is already active")
         if self.ctx.model is not self._model:
             raise RuntimeError("shared model changed before session opened")
-        from slime_kl0.megatron import install_kl0
-
-        run_dir = Path(self.ctx.run_dir)
-        report = install_kl0(self._model, self.config, kda_cache_dir=run_dir / f"kda{self.ctx.rank}")
-        enter = getattr(report, "__enter__", None)
-        if callable(enter):
-            report = enter()
+        engine = self._api.KL0Engine(self.ctx, self.config)
+        report = engine.open()
+        self._engine = engine
         self._report = report
         self._active = True
         self._tainted = False
@@ -210,18 +207,12 @@ class SharedMegatronSession:
 
     def close(self) -> None:
         """Idempotently uninstall KL0 patches and release session state."""
-        report = self._report
+        engine = self._engine
         self._active = False
+        self._engine = None
         self._report = None
-        if report is None:
-            return
-        exit_fn = getattr(report, "__exit__", None)
-        if callable(exit_fn):
-            exit_fn(None, None, None)
-        else:
-            uninstall = getattr(report, "uninstall", None)
-            if callable(uninstall):
-                uninstall()
+        if engine is not None:
+            engine.close()
 
     def __enter__(self) -> "SharedMegatronSession":
         return self.open()
@@ -236,9 +227,7 @@ class SharedMegatronSession:
 
     def on_world_reset(self, *, destroy: bool = False) -> None:
         """Drop cached Gloo CPU sync handles when WORLD is torn down or reloaded."""
-        from slime_kl0.megatron.rollout.continuous import reset_cpu_sync_group
-
-        reset_cpu_sync_group(destroy=destroy)
+        self._api.reset_cpu_sync_group(destroy=destroy)
 
     def advance_weight_version(self, next_version: str | int | None = None) -> str:
         """Record an in-place optimizer update on the shared model and advance bound version."""
@@ -295,8 +284,6 @@ class SharedMegatronSession:
         into ``coordinate_preflight`` so every EP rank participates in the collective check
         before raising, avoiding single-rank collective deadlocks.
         """
-        from slime_kl0.megatron.rollout.backends import run_rollout
-
         local_error: Exception | None = preflight_error
         version = ""
         items: list[tuple[str, tuple[int, ...]]] = []
@@ -352,14 +339,7 @@ class SharedMegatronSession:
 
         training = self._model.training
         try:
-            result = run_rollout(
-                self.ctx,
-                self.config,
-                self.config.rollout_backend,
-                padded_prompts,
-                response_length,
-                seed,
-            )
+            result = self._engine.generate(padded_prompts, response_length, seed)
         except Exception as exc:
             if sync_preflight:
                 self.mark_tainted(f"rollout failure: {exc}")
@@ -400,11 +380,9 @@ class SharedMegatronSession:
     ) -> tuple[list[Trace], list[str], Any]:
         """Run slot-based continuous-batching rollout on the shared Megatron model.
 
-        Passes ``per_request_rng=True`` to ``rollout_continuous`` so every request's seed is
-        honored deterministically regardless of rank or slot assignment.
+        Passes ``per_request_rng=True`` to ``KL0Engine.generate_continuous`` so every request's
+        seed is honored deterministically regardless of rank or slot assignment.
         """
-        from slime_kl0.megatron.rollout.continuous import RolloutRequest, rollout_continuous
-
         local_error: Exception | None = preflight_error
         version = ""
         parsed: list[tuple[str, tuple[int, ...], int, int]] = []
@@ -448,7 +426,7 @@ class SharedMegatronSession:
             raise local_error
 
         rollout_reqs = [
-            RolloutRequest(
+            self._api.RolloutRequest(
                 request_id=idx,
                 prompt=ptoks,
                 max_new_tokens=max_new,
@@ -460,10 +438,7 @@ class SharedMegatronSession:
 
         training = self._model.training
         try:
-            result = rollout_continuous(
-                self.ctx,
-                self.config,
-                self.config.rollout_backend,
+            result = self._engine.generate_continuous(
                 rollout_reqs,
                 slot_capacity=slot_capacity,
                 per_request_rng=True,
@@ -500,17 +475,8 @@ def shared_megatron(ctx: RuntimeContext, config: KL0Config):
     All expert-parallel ranks must enter and generate in lockstep. The caller
     owns distributed initialization, training, policy versions and teardown.
     """
-    from slime_kl0.megatron import install_kl0
-
-    session = SharedMegatronSession(ctx, config, initial_weight_version=None)
-    with install_kl0(ctx.model, config, kda_cache_dir=ctx.run_dir / f"kda{ctx.rank}") as report:
-        session._report = report
-        session._active = True
-        try:
-            yield session.generate
-        finally:
-            session._active = False
-            session._report = None
+    with SharedMegatronSession(ctx, config, initial_weight_version=None) as session:
+        yield session.generate
 
 
 __all__ = [

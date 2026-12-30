@@ -12,10 +12,11 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from slime_kl0 import Trace, compare
 from slime_kl0.backends.megatron import (
@@ -30,7 +31,6 @@ from slime_kl0.integrations.slime import (
     DualEngineAuditError,
     DualEngineAuditRecorder,
     SharedAuditError,
-    SharedMegatronActorMixin,
     apply_trace_to_sample,
     create_shared_megatron_actor_cls,
     extract_prompt_tokens,
@@ -43,7 +43,8 @@ from slime_kl0.integrations.slime import (
     plan_fixed_ep_shards,
     training_traces_from_rollout_data,
 )
-from slime_kl0.megatron import KL0Config
+
+from ._fake_megatron_kl0 import FakeKL0Config, default_generate, make_fake_megatron_kl0
 
 
 class _Vec(list):
@@ -336,11 +337,8 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
                 collective_min_max=lambda vec: ([0, 0, 0, 0, 0, 0, 0], list(vec)),
             )
 
-    @patch("slime_kl0.megatron.install_kl0")
-    @patch("slime_kl0.megatron.rollout.backends.run_rollout", side_effect=_fake_run_rollout)
-    @patch("slime_kl0.megatron.rollout.continuous.rollout_continuous", side_effect=_fake_rollout_continuous)
-    def test_session_rejects_bound_version_override_and_blocks_before_collective(self, cont_mock, run_mock, install_mock):
-        install_mock.return_value = _FakeInstallReport()
+    def test_session_rejects_bound_version_override_and_blocks_before_collective(self):
+        fake_mod, tracker = make_fake_megatron_kl0()
         model = _FakeModel()
         ctx = SimpleNamespace(
             model=model,
@@ -349,39 +347,42 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
             args=SimpleNamespace(tensor_model_parallel_size=1, rollout_temperature=1),
         )
 
-        # Fixed padded-count mismatch aborts BEFORE run_rollout is entered.
+        # Fixed padded-count mismatch aborts BEFORE KL0Engine.generate is entered.
         def _mismatch_padded(vec):
             return [1, vec[1], vec[2], 1, vec[4], vec[5], vec[6]], [1, vec[1], vec[2], 3, vec[4], vec[5], vec[6]]
 
-        with SharedMegatronSession(ctx, KL0Config(), initial_weight_version="0", collective_min_max=_mismatch_padded) as sess:
-            with self.assertRaisesRegex(CollectiveSyncError, "padded batch size"):
-                sess.generate({"q0": [1, 2]}, response_length=2, seed=7, pad_to=3, sync_preflight=True)
-            self.assertEqual(run_mock.call_count, 0)
+        with patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+            with SharedMegatronSession(ctx, FakeKL0Config(), initial_weight_version="0", collective_min_max=_mismatch_padded) as sess:
+                with self.assertRaisesRegex(CollectiveSyncError, "padded batch size"):
+                    sess.generate({"q0": [1, 2]}, response_length=2, seed=7, pad_to=3, sync_preflight=True)
+                self.assertEqual(len(tracker.generate_calls), 0)
 
-        # Continuous slot_capacity mismatch aborts BEFORE rollout_continuous is entered.
-        def _mismatch_cap(vec):
-            return [1, vec[1], 0, 4, vec[4], vec[5], vec[6]], [1, vec[1], 0, 16, vec[4], vec[5], vec[6]]
+            # Continuous slot_capacity mismatch aborts BEFORE KL0Engine.generate_continuous is entered.
+            def _mismatch_cap(vec):
+                return [1, vec[1], 0, 4, vec[4], vec[5], vec[6]], [1, vec[1], 0, 16, vec[4], vec[5], vec[6]]
 
-        with SharedMegatronSession(ctx, KL0Config(), initial_weight_version="0", collective_min_max=_mismatch_cap) as sess:
-            with self.assertRaisesRegex(CollectiveSyncError, "slot_capacity"):
-                sess.generate_continuous([("q0", [1, 2], 4, 7)], slot_capacity=16, sync_preflight=True)
-            self.assertEqual(cont_mock.call_count, 0)
+            with SharedMegatronSession(ctx, FakeKL0Config(), initial_weight_version="0", collective_min_max=_mismatch_cap) as sess:
+                with self.assertRaisesRegex(CollectiveSyncError, "slot_capacity"):
+                    sess.generate_continuous([("q0", [1, 2], 4, 7)], slot_capacity=16, sync_preflight=True)
+                self.assertEqual(len(tracker.continuous_calls), 0)
 
-        # Bound session rejects arbitrary weight_version override in both fixed and continuous modes.
-        with SharedMegatronSession(ctx, KL0Config(), initial_weight_version="0") as sess:
-            with self.assertRaisesRegex(ValueError, "cannot override bound weight_version"):
-                sess.generate({"q0": [1, 2]}, weight_version="99", response_length=2, seed=7)
-            with self.assertRaisesRegex(ValueError, "cannot override bound weight_version"):
-                sess.generate_continuous([("q0", [1, 2], 4, 7)], weight_version="99", slot_capacity=4)
-            # Advancing version transitions cleanly.
-            self.assertEqual(sess.advance_weight_version(), "1")
-            traces = sess.generate({"q0": [1, 2]}, response_length=2, seed=7)
-            self.assertEqual(traces[0].weight_version, "1")
+            # Bound session rejects arbitrary weight_version override in both fixed and continuous modes.
+            with SharedMegatronSession(ctx, FakeKL0Config(), initial_weight_version="0") as sess:
+                with self.assertRaisesRegex(ValueError, "cannot override bound weight_version"):
+                    sess.generate({"q0": [1, 2]}, weight_version="99", response_length=2, seed=7)
+                with self.assertRaisesRegex(ValueError, "cannot override bound weight_version"):
+                    sess.generate_continuous([("q0", [1, 2], 4, 7)], weight_version="99", slot_capacity=4)
+                # Advancing version transitions cleanly.
+                self.assertEqual(sess.advance_weight_version(), "1")
+                traces = sess.generate({"q0": [1, 2]}, response_length=2, seed=7)
+                self.assertEqual(traces[0].weight_version, "1")
+                sess.on_world_reset(destroy=True)
+            self.assertEqual(tracker.reset_sync_calls, [True])
 
-        # Original single-machine shared_megatron context manager remains unbound and caller-driven.
-        with shared_megatron(ctx, KL0Config()) as generate:
-            t1 = generate({"q0": [1, 2]}, weight_version="v-custom", response_length=2, seed=7)
-            self.assertEqual(t1[0].weight_version, "v-custom")
+            # Original single-machine shared_megatron context manager remains unbound and caller-driven.
+            with shared_megatron(ctx, FakeKL0Config()) as generate:
+                t1 = generate({"q0": [1, 2]}, weight_version="v-custom", response_length=2, seed=7)
+                self.assertEqual(t1[0].weight_version, "v-custom")
 
 
 class TestSharedMegatronRayLoop(unittest.TestCase):
@@ -389,39 +390,31 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
         actor_cls = create_shared_megatron_actor_cls(_FakeMegatronTrainRayActorBase)
         world_size = 4
         actors = []
-        reports: list[_FakeInstallReport] = []
+        for rank in range(world_size):
+            actor = actor_cls(rank=rank, world_size=world_size, run_dir=tmp_dir)
+            args = SimpleNamespace(
+                rank=rank,
+                local_rank=rank,
+                world_size=world_size,
+                tensor_model_parallel_size=1,
+                rollout_temperature=1,
+                start_rollout_id=0,
+                update_weight_start_version=0,
+                rollout_batch_size=5,
+                rollout_max_response_len=3,
+                kl0_run_dir=str(tmp_dir),
+                kl0_config=FakeKL0Config(),
+                kl0_backend="megatron",
+                kl0_policy="strict" if strict_audit else "report",
+            )
+            actor.init(args, role="actor")
+            actors.append(actor)
+        return actors
 
-        def _fake_install(*_args, **_kwargs):
-            rep = _FakeInstallReport()
-            reports.append(rep)
-            return rep
-
-        with patch("slime_kl0.megatron.install_kl0", side_effect=_fake_install):
-            for rank in range(world_size):
-                actor = actor_cls(rank=rank, world_size=world_size, run_dir=tmp_dir)
-                args = SimpleNamespace(
-                    rank=rank,
-                    local_rank=rank,
-                    world_size=world_size,
-                    tensor_model_parallel_size=1,
-                    rollout_temperature=1,
-                    start_rollout_id=0,
-                    update_weight_start_version=0,
-                    rollout_batch_size=5,
-                    rollout_max_response_len=3,
-                    kl0_run_dir=str(tmp_dir),
-                    kl0_config=KL0Config(),
-                    kl0_backend="megatron",
-                    kl0_policy="strict" if strict_audit else "report",
-                )
-                actor.init(args, role="actor")
-                actors.append(actor)
-        return actors, reports
-
-    @patch("slime_kl0.megatron.rollout.backends.run_rollout", side_effect=_fake_run_rollout)
-    def test_two_round_standard_ray_loop_ep4_shared_instance(self, run_rollout_mock):
-        with TemporaryDirectory() as tmp:
-            actors, install_reports = self._make_ep4_actors(Path(tmp))
+    def test_two_round_standard_ray_loop_ep4_shared_instance(self):
+        fake_mod, tracker = make_fake_megatron_kl0()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+            actors = self._make_ep4_actors(Path(tmp))
             initial_model_ids = [id(a.model[0]) for a in actors]
 
             # Startup update_weights() (matches slime/train.py:21) keeps initial version "0".
@@ -447,9 +440,9 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             self.assertTrue(all(type(v) in (int, float) for v in out0.metrics.values()))
             self.assertEqual([a.get_kl0_state()["model_id"] for a in actors], initial_model_ids)
             # Every rank executed padded batch size 2 in lockstep (4 calls, each with 2 prompts).
-            self.assertEqual(run_rollout_mock.call_count, 4)
-            for call in run_rollout_mock.call_args_list:
-                self.assertEqual(len(call.args[3]), 2)
+            self.assertEqual(len(tracker.generate_calls), 4)
+            for call in tracker.generate_calls:
+                self.assertEqual(len(call[2]), 2)
             for idx, sample in enumerate(out0.samples):
                 self.assertIsNone(sample.rollout_id)
                 self.assertEqual(sample.metadata["kl0_rollout_id"], 0)
@@ -495,10 +488,10 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             v2 = [a.update_weights() for a in actors]
             self.assertEqual(v2, ["2", "2", "2", "2"])
             self.assertEqual([id(a.model[0]) for a in actors], initial_model_ids)
-            self.assertEqual(len(install_reports), 4)
+            self.assertEqual(tracker.open_calls, 4)
             self.assertTrue(all(a.super_update_weights_calls == 0 for a in actors))
 
-            # sleep/wake_up are explicitly unsupported in shared mode; close_kl0 uninstalls idempotently.
+            # sleep/wake_up are explicitly unsupported in shared mode; close_kl0 closes idempotently.
             with self.assertRaises(NotImplementedError):
                 actors[0].sleep()
             with self.assertRaises(NotImplementedError):
@@ -506,12 +499,12 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             for actor in actors:
                 actor.close_kl0()
                 actor.close_kl0()
-            self.assertEqual([rep.uninstall_calls for rep in install_reports], [1, 1, 1, 1])
+            self.assertEqual([eng.closed_count for eng in tracker.engines], [1, 1, 1, 1])
 
-    @patch("slime_kl0.megatron.rollout.continuous.rollout_continuous", side_effect=_fake_rollout_continuous)
-    def test_continuous_ep4_with_idle_ranks_participating_in_lockstep(self, cont_mock):
-        with TemporaryDirectory() as tmp:
-            actors, _ = self._make_ep4_actors(Path(tmp))
+    def test_continuous_ep4_with_idle_ranks_participating_in_lockstep(self):
+        fake_mod, tracker = make_fake_megatron_kl0()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+            actors = self._make_ep4_actors(Path(tmp))
             # Only 2 prompts across 4 EP ranks -> ranks 2 & 3 receive [] and still participate!
             samples = [
                 _FakeSample(index=0, prompt=[1, 2, 3], max_new_tokens=4),
@@ -525,26 +518,26 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
                 eos_token_ids={999},
             )
             out = generate_rollout(actors[0].args, rollout_id=0, data_source=data_source)
-            self.assertEqual(cont_mock.call_count, 4)
-            req_counts = [len(call.args[3]) for call in cont_mock.call_args_list]
+            self.assertEqual(len(tracker.continuous_calls), 4)
+            req_counts = [len(call[2]) for call in tracker.continuous_calls]
             self.assertEqual(req_counts, [1, 1, 0, 0])
+            self.assertTrue(all(call[4] is True for call in tracker.continuous_calls))
             self.assertEqual(out.samples[0].status, _FakeSample.Status.COMPLETED)
             self.assertEqual(out.samples[1].status, _FakeSample.Status.TRUNCATED)
 
     def test_ep_rank_failure_taints_all_actors_and_blocks_subsequent_use(self):
-        with TemporaryDirectory() as tmp:
-            actors, _ = self._make_ep4_actors(Path(tmp))
+        def _failing_generate(ctx, cfg, prompts, resp_len, seed):
+            if ctx.rank == 2:
+                raise RuntimeError("rank-2 CUDA failure")
+            return default_generate(ctx, cfg, prompts, resp_len, seed)
 
-            def _failing_rollout(ctx, cfg, backend, prompts, resp_len, seed):
-                if ctx.rank == 2:
-                    raise RuntimeError("rank-2 CUDA failure")
-                return _fake_run_rollout(ctx, cfg, backend, prompts, resp_len, seed)
-
+        fake_mod, _tracker = make_fake_megatron_kl0(generate_fn=_failing_generate)
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+            actors = self._make_ep4_actors(Path(tmp))
             samples = [_FakeSample(index=i, prompt=[1, 2]) for i in range(4)]
             generate_rollout = make_shared_rollout_fn(actors, response_length=2)
-            with patch("slime_kl0.megatron.rollout.backends.run_rollout", side_effect=_failing_rollout):
-                with self.assertRaisesRegex(CollectiveSyncError, "rank-2 CUDA failure"):
-                    generate_rollout(actors[0].args, rollout_id=0, data_source=_FakeDataSource([samples]))
+            with self.assertRaisesRegex(CollectiveSyncError, "rank-2 CUDA failure"):
+                generate_rollout(actors[0].args, rollout_id=0, data_source=_FakeDataSource([samples]))
 
             # All 4 actors are tainted and refuse further rollout or training (no auto-pass).
             for actor in actors:

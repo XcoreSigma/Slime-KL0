@@ -1,7 +1,6 @@
 #!/bin/bash
-# Modified for Slime-KL0.
-# Single-framework Megatron strict KL0 rollout + training entrypoint (GLM-5.3-Flash).
-# Requires an environment with Megatron-LM, slime, FLA, and TileLang installed.
+# Single-framework Megatron strict KL0 rollout + training launcher (GLM-5.3-Flash).
+# Requires megatron-kl0[runtime]==0.2.0, Megatron-LM, slime, FLA, and TileLang.
 set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -19,7 +18,9 @@ fi
 mkdir -p "$RUN_DIR"
 
 export CUDA_VISIBLE_DEVICES="$GPUS"
-export PYTHONPATH="$REPO_ROOT/src:${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
+export PYTHONPATH="$REPO_ROOT/src:${MEGATRON_KL0_ROOT:+$MEGATRON_KL0_ROOT/src:}${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
+
+python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
 
 # Deterministic CUDA / NCCL environment
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
@@ -55,7 +56,7 @@ torchrun \
   --master-addr=127.0.0.1 \
   --master-port="${PORT:-39721}" \
   --nproc-per-node="${NPROC:-4}" \
-  -m slime_kl0.megatron.training.trainer "${MODEL_ARGS[@]}" \
+  -m megatron_kl0.training.trainer "${MODEL_ARGS[@]}" \
   --debug-train-only --actor-num-nodes 1 --actor-num-gpus-per-node "${NPROC:-4}" \
   --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode raw --seed 42 \
   --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \

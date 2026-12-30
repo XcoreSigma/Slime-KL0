@@ -41,7 +41,12 @@ from slime_kl0.integrations.slime.shared_actor import (
     build_runtime_context_from_actor,
     create_shared_megatron_actor_cls,
 )
-from slime_kl0.megatron import KL0Config
+
+from ._fake_megatron_kl0 import FakeKL0Config, make_fake_megatron_kl0
+
+
+def _serializable_test_reward_fn(_args, sample) -> float:
+    return float(sample.response_length * 2 + sample.index)
 
 
 class _Vec(list):
@@ -85,10 +90,10 @@ class _FakeSample:
         COMPLETED = "completed"
         TRUNCATED = "truncated"
 
-    def __init__(self, *, index: int, prompt: Sequence[int], max_new_tokens: int | None = None) -> None:
+    def __init__(self, *, index: int, prompt: Sequence[int] | str, max_new_tokens: int | None = None) -> None:
         self.index = index
-        self.prompt = list(prompt)
-        self.tokens: list[int] = list(prompt)
+        self.prompt = list(prompt) if isinstance(prompt, (list, tuple)) else prompt
+        self.tokens: list[int] = list(prompt) if isinstance(prompt, (list, tuple)) else []
         self.response = ""
         self.response_length = 0
         self.rollout_log_probs: list[float] | None = None
@@ -271,7 +276,7 @@ def _valid_args(tmp_dir: Path, **overrides) -> SimpleNamespace:
         kl0_policy="strict",
         kl0_trace_dir=str(tmp_dir / "traces"),
         kl0_run_dir=str(tmp_dir / "run"),
-        kl0_config=KL0Config(),
+        kl0_config=FakeKL0Config(),
         kl0_actor_registry_name="job-shared-0",
         rollout_function_path=SHARED_ROLLOUT_FUNCTION_PATH,
         rollout_batch_size=2,
@@ -317,6 +322,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
     def tearDown(self) -> None:
         entrypoint._LOCAL_ACTOR_REGISTRIES.clear()
         entrypoint._RAY_REGISTRY_HANDLES.clear()
+        entrypoint._TOKENIZER_CACHE.clear()
 
     def test_top_level_callables_load_and_fail_closed_when_unbound(self):
         self.assertIs(_load_function(SHARED_ROLLOUT_FUNCTION_PATH), generate_shared_rollout)
@@ -373,6 +379,10 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 {"get_mismatch_metrics": False},
                 {"kl0_trace_dir": None},
                 {"kl0_trace_dir": "   "},
+                {"kl0_tokenizer_path": "   "},
+                {"kl0_reward_fn_path": "   "},
+                {"kl0_tokenizer": object(), "kl0_tokenizer_path": "/tok"},
+                {"kl0_reward_fn": lambda a, s: 1.0, "kl0_reward_fn_path": "pkg.fn"},
             ]
             for kw in value_err_cases:
                 with self.subTest(value_err=kw):
@@ -388,11 +398,10 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
             with self.assertRaises(NotImplementedError):
                 generate_shared_rollout(_valid_args(tdir), 0, _GroupedDataSource([]), evaluation=True)
 
-    @patch("slime_kl0.megatron.install_kl0", side_effect=lambda *a, **kw: _FakeInstallReport())
-    @patch("slime_kl0.megatron.rollout.backends.run_rollout", side_effect=_fake_run_rollout)
-    def test_ray_registry_strong_ref_and_two_round_upstream_loop_with_evidence(self, _run_mock, _install_mock):
+    def test_ray_registry_strong_ref_and_two_round_upstream_loop_with_evidence(self):
         fake_ray = _FakeRayModule()
-        with TemporaryDirectory() as tmp:
+        fake_megatron, _tracker = make_fake_megatron_kl0()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
             tdir = Path(tmp)
             # Configure registry name on args BEFORE RolloutManager deepcopies args.
             args = _valid_args(
@@ -553,18 +562,134 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 self.assertTrue(reg_handle.killed)
                 self.assertNotIn(reg_key, fake_ray.named_actors)
 
+    def test_serializable_tokenizer_and_reward_paths_survive_deepcopy_and_resolve_in_process(self):
+        fake_megatron, _tracker = make_fake_megatron_kl0()
+        load_calls: list[tuple[str, bool]] = []
+
+        class _FakeTok:
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                return [ord(ch) for ch in text[:2]]
+
+            def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+                return f"dec:{list(ids)}"
+
+        def _fake_load_tokenizer(path: str, *, trust_remote_code: bool = True):
+            load_calls.append((path, trust_remote_code))
+            return _FakeTok()
+
+        reward_path = f"{__name__}._serializable_test_reward_fn"
+        load_fn_calls: list[str] = []
+
+        def _fake_slime_load_fn(path: str):
+            load_fn_calls.append(path)
+            return _load_function(path)
+
+        slime_proc = types.ModuleType("slime.utils.processing_utils")
+        slime_proc.load_tokenizer = _fake_load_tokenizer
+        slime_misc = types.ModuleType("slime.utils.misc")
+        slime_misc.load_function = _fake_slime_load_fn
+
+        with TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            args = _valid_args(
+                tdir,
+                kl0_actor_registry_name="job-serializable",
+                kl0_tokenizer_path="/models/glm53-tok",
+                kl0_reward_fn_path=reward_path,
+                rollout_batch_size=2,
+                rollout_max_response_len=2,
+            )
+            # Serializable string paths preserve args equality across deepcopy (validate_attachment).
+            copied_args = copy.deepcopy(args)
+            self.assertEqual(args, copied_args)
+
+            # Initialize actor first (actor process), then resolve paths inside rollout process.
+            with patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+                actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
+                actor = actor_cls(rank=0, world_size=1)
+                actor.init(args, role="actor")
+                bind_shared_actors([actor], registry_name="job-serializable", use_ray=False)
+
+                ds = _GroupedDataSource(
+                    [
+                        [[_FakeSample(index=0, prompt="hi"), _FakeSample(index=1, prompt="ok")]],
+                        [[_FakeSample(index=2, prompt="go")]],
+                    ]
+                )
+                slime_rollout_types = types.ModuleType("slime.rollout.base_types")
+                slime_rollout_types.RolloutFnTrainOutput = lambda samples, metrics=None: SimpleNamespace(
+                    samples=samples, metrics=metrics
+                )
+                with patch.dict(
+                    sys.modules,
+                    {
+                        "slime": types.ModuleType("slime"),
+                        "slime.utils": types.ModuleType("slime.utils"),
+                        "slime.utils.processing_utils": slime_proc,
+                        "slime.utils.misc": slime_misc,
+                        "slime.rollout": types.ModuleType("slime.rollout"),
+                        "slime.rollout.base_types": slime_rollout_types,
+                    },
+                ):
+                    out0 = generate_shared_rollout(copied_args, rollout_id=0, data_source=ds)
+                    self.assertEqual(load_calls, [("/models/glm53-tok", True)])
+                    self.assertEqual(load_fn_calls, [reward_path])
+                    self.assertEqual(out0.samples[0][0].reward, 4.0)
+                    self.assertEqual(out0.samples[0][1].reward, 5.0)
+                    self.assertTrue(out0.samples[0][0].response.startswith("dec:"))
+
+                    # Tokenizer is cached on subsequent rollouts in the same process.
+                    actor.train_actor(0, _split_by_dp_no_metadata(out0.samples, 0, 1))
+                    actor.update_weights()
+                    out1 = generate_shared_rollout(copied_args, rollout_id=1, data_source=ds)
+                    self.assertEqual(len(load_calls), 1)
+                    self.assertEqual(out1.samples[0][0].reward, 6.0)
+
+            # Fallback to transformers.AutoTokenizer + stdlib importlib when slime is absent.
+            entrypoint._TOKENIZER_CACHE.clear()
+            hf_calls: list[tuple[str, bool]] = []
+            fake_transformers = types.ModuleType("transformers")
+            fake_transformers.AutoTokenizer = SimpleNamespace(
+                from_pretrained=lambda p, trust_remote_code=True: (
+                    hf_calls.append((p, trust_remote_code)) or _FakeTok()
+                )
+            )
+            with patch("importlib.util.find_spec", return_value=None):
+                with patch.dict(
+                    sys.modules,
+                    {"megatron_kl0": fake_megatron, "transformers": fake_transformers},
+                ):
+                    actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
+                    actor = actor_cls(rank=0, world_size=1)
+                    actor.init(args, role="actor")
+                    bind_shared_actors([actor], registry_name="job-serializable", use_ray=False)
+                    ds = _GroupedDataSource([[[_FakeSample(index=9, prompt="xy")]]])
+                    out = generate_shared_rollout(
+                        _valid_args(
+                            tdir,
+                            kl0_actor_registry_name="job-serializable",
+                            kl0_tokenizer_path="/models/hf-tok",
+                            kl0_reward_fn_path=reward_path,
+                            rollout_batch_size=1,
+                            rollout_max_response_len=2,
+                        ),
+                        rollout_id=3,
+                        data_source=ds,
+                    )
+                    self.assertEqual(hf_calls, [("/models/hf-tok", True)])
+                    self.assertEqual(out.samples[0][0].reward, 13.0)
+
 
 class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
     def _make_barrier_actors(self, tmp_dir: Path, world_size: int = 2):
         hub = _ThreadedBarrierCollective(world_size)
         actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
         actors = []
-        with patch("slime_kl0.megatron.install_kl0", side_effect=lambda *a, **kw: _FakeInstallReport()):
-            for rank in range(world_size):
-                actor = actor_cls(rank=rank, world_size=world_size, collective_min_max=hub.reducer_for_rank(rank))
-                args = _valid_args(tmp_dir, rank=rank, local_rank=rank, world_size=world_size)
-                actor.init(args, role="actor")
-                actors.append(actor)
+        for rank in range(world_size):
+            actor = actor_cls(rank=rank, world_size=world_size, collective_min_max=hub.reducer_for_rank(rank))
+            args = _valid_args(tmp_dir, rank=rank, local_rank=rank, world_size=world_size)
+            actor.init(args, role="actor")
+            actors.append(actor)
         return actors, hub
 
     def _run_concurrent(self, fns):
@@ -586,7 +711,8 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
         return results, errors
 
     def test_single_rank_state_and_version_errors_coordinate_without_deadlock(self):
-        with TemporaryDirectory() as tmp:
+        fake_megatron, _tracker = make_fake_megatron_kl0()
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
             # Case 1: Only rank 0 has pending_version_bump=True; rank 1 is clean.
             actors, hub = self._make_barrier_actors(Path(tmp), world_size=2)
             actors[0]._kl0_pending_version_bump = True
@@ -662,6 +788,7 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
             self.assertLess(prev[1], curr[0], f"seed intervals overlapped: {prev} vs {curr}")
 
     def test_broken_slime_import_is_not_swallowed(self):
+        fake_megatron, _tracker = make_fake_megatron_kl0()
         with patch("importlib.util.find_spec", return_value=SimpleNamespace(name="slime")):
             with patch.dict(sys.modules, {"slime": None, "slime.rollout": None, "slime.rollout.base_types": None}):
                 with self.assertRaises(ImportError):
@@ -679,7 +806,12 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
             )
             with patch.dict(
                 sys.modules,
-                {"slime": None, "slime.backends": None, "slime.backends.megatron_utils": None},
+                {
+                    "megatron_kl0": fake_megatron,
+                    "slime": None,
+                    "slime.backends": None,
+                    "slime.backends.megatron_utils": None,
+                },
             ):
                 with self.assertRaises(ImportError):
                     build_runtime_context_from_actor(actor)

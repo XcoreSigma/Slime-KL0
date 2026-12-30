@@ -24,6 +24,9 @@ A [slime driver with KL0 enabled](docs/integration.md#selecting-a-backend-in-sli
 accepts `--kl0-backend megatron` or `--kl0-backend sglang`. Add
 `--kl0-policy strict` to stop on drift or `--kl0-policy report` to record
 it and continue. Both policies require complete, aligned evidence.
+When enabling `--get-mismatch-metrics` with slime's `parse_args`, also pass
+`--custom-tis-function-path slime.backends.megatron_utils.loss.vanilla_tis_function`
+and leave `--use-tis` disabled.
 
 The adapters have CPU integration tests with local Ray processes and synthetic
 model outputs. GPU training through Ray and live SGLang synchronization still
@@ -31,7 +34,8 @@ need hardware validation.
 
 ## Try a CPU audit
 
-The offline audit needs Python 3.10 or later and no third-party packages.
+The base package, SGLang audit hooks and offline CLI need Python 3.10 or later
+and no third-party packages (and do not require `megatron-kl0`).
 From the repository root in an activated Python environment, run
 
 ```bash
@@ -69,14 +73,17 @@ upstream checks and use `slime-kl0 layerwise` to locate a mismatch.
 
 ## Exercise the shared model
 
-Use a compatible slime and Megatron-LM environment with PyTorch, Triton,
-Transformer Engine, FLA, TileLang and the GLM-5.3-Flash model plugin.
-The `megatron` extra installs small Python utilities. Supply the GPU stack
-separately. Use four available H200 GPUs, a four-layer GLM-5.3-Flash
-checkpoint and a new output directory.
+The `megatron` rollout backend uses the optional `megatron-kl0[runtime]==0.2.0`
+engine package alongside a compatible slime and Megatron-LM environment with
+PyTorch, Triton, Transformer Engine, FLA, TileLang and the GLM-5.3-Flash model
+plugin. Install `megatron-kl0[runtime]==0.2.0` from a local checkout or wheel
+(it is not yet published to PyPI), then install `slime-kl0[megatron]` or pass
+`MEGATRON_KL0_ROOT=/path/to/Megatron-KL0`. Supply the GPU stack separately.
+Use four available H200 GPUs, a four-layer GLM-5.3-Flash checkpoint and a new
+output directory.
 
 ```bash
-python -m pip install -e '.[megatron]'
+python -m pip install -e /path/to/Megatron-KL0'[runtime]' -e .
 SLIME_ROOT=/path/to/slime MEGATRON_ROOT=/path/to/Megatron-LM \
 GPUS=0,1,2,3 HF_CHECKPOINT=/path/to/checkpoint \
 PROMPT_DATA=/path/to/prompts.jsonl RUN_DIR=/path/to/new-run \

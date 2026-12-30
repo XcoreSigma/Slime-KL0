@@ -8,16 +8,20 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import types
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
 from slime_kl0 import Backend, Trace, compare
 from slime_kl0.backends.sglang import from_response
-from slime_kl0.backends.megatron import shared_megatron
+from slime_kl0.backends.megatron import (
+    REQUIRED_MEGATRON_KL0_VERSION,
+    load_megatron_kl0,
+    shared_megatron,
+)
 from slime_kl0.cli import main
 from slime_kl0.integrations.slime import from_sample
-from slime_kl0.megatron import KL0Config
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -120,37 +124,118 @@ class TestShared(unittest.TestCase):
                                    args=SimpleNamespace(rollout_temperature=1, tensor_model_parallel_size=1))
         self.kw = dict(weight_version="1", response_length=1, seed=123)
 
-    @patch("slime_kl0.megatron.install_kl0")
-    @patch("slime_kl0.megatron.rollout.backends.run_rollout")
-    def test_sharing_and_cleanup(self, run, install):
-        run.return_value = SimpleNamespace(seqs=[Mock(tolist=lambda: [1, 2])],
-                                           sampler_logprobs=[Vector([-1.])])
-        with shared_megatron(self.ctx, KL0Config()) as generate:
-            result = generate({"q": [1]}, **self.kw)
-            self.assertEqual(result, [Trace("q", "1", (1, 2), (-1.,))])
-            self.assertIs(install.call_args.args[0], self.model)
-            self.assertIs(run.call_args.args[0].model, self.model)
-            run.side_effect = RuntimeError("decode")
-            with self.assertRaisesRegex(RuntimeError, "decode"):
-                generate({"q": [1]}, **self.kw)
-            self.model.train.assert_called_with(True)
-            self.ctx.model = Mock()
-            with self.assertRaisesRegex(RuntimeError, "no longer active"):
-                generate({"q": [1]}, **self.kw)
-        install.return_value.__exit__.assert_called_once()
-        self.ctx.model = self.model
-        with self.assertRaises(RuntimeError):
-            generate({"q": [1]}, **self.kw)
+    def _make_stub_module(self, *, version="0.2.0", generate_mock=None, close_mock=None, open_mock=None):
+        gen = generate_mock or Mock(
+            return_value=SimpleNamespace(seqs=[Mock(tolist=lambda: [1, 2])], sampler_logprobs=[Vector([-1.0])])
+        )
+        closer = close_mock or Mock()
+        opener = open_mock or Mock(return_value={"installed": True})
+        created = []
 
-    def test_no_external_engine_package(self):
+        class _StubEngine:
+            def __init__(self, ctx, config):
+                self.ctx = ctx
+                self.config = config
+                created.append(self)
+
+            def open(self):
+                return opener()
+
+            def close(self):
+                return closer()
+
+            def generate(self, prompts, max_new_tokens, seed):
+                return gen(prompts, max_new_tokens, seed)
+
+            def generate_continuous(self, requests, *, slot_capacity, per_request_rng=True):
+                raise NotImplementedError
+
+        mod = types.ModuleType("megatron_kl0")
+        if version is not None:
+            mod.__version__ = version
+        mod.KL0Config = SimpleNamespace
+        mod.RuntimeContext = SimpleNamespace
+        mod.KL0Engine = _StubEngine
+        mod.RolloutRequest = SimpleNamespace
+        mod.make_request_seed = lambda b, s, i: b + s + i
+        mod.reset_cpu_sync_group = Mock()
+        return mod, created, opener, closer, gen
+
+    def test_sharing_and_cleanup(self):
+        mod, created, opener, closer, gen = self._make_stub_module()
+        cfg = SimpleNamespace(rollout_backend="piecewise_graph")
+        with patch.dict(sys.modules, {"megatron_kl0": mod}):
+            with shared_megatron(self.ctx, cfg) as generate:
+                result = generate({"q": [1]}, **self.kw)
+                self.assertEqual(result, [Trace("q", "1", (1, 2), (-1.0,))])
+                self.assertEqual(len(created), 1)
+                self.assertIs(created[0].ctx.model, self.model)
+                self.assertIs(created[0].config, cfg)
+                opener.assert_called_once()
+                gen.assert_called_once_with([(1,)], 1, 123)
+                gen.side_effect = RuntimeError("decode")
+                with self.assertRaisesRegex(RuntimeError, "decode"):
+                    generate({"q": [1]}, **self.kw)
+                self.model.train.assert_called_with(True)
+                self.ctx.model = Mock()
+                with self.assertRaisesRegex(RuntimeError, "no longer active"):
+                    generate({"q": [1]}, **self.kw)
+            closer.assert_called_once()
+            self.ctx.model = self.model
+            with self.assertRaises(RuntimeError):
+                generate({"q": [1]}, **self.kw)
+
+    def test_missing_or_incompatible_megatron_kl0_fails_explicitly(self):
+        cfg = SimpleNamespace(rollout_backend="piecewise_graph")
+        with patch.dict(sys.modules, {"megatron_kl0": None}):
+            with self.assertRaisesRegex(ImportError, REQUIRED_MEGATRON_KL0_VERSION):
+                load_megatron_kl0()
+            with self.assertRaisesRegex(ImportError, "not installed"):
+                with shared_megatron(self.ctx, cfg):
+                    pass
+
+        old_mod, *_ = self._make_stub_module(version="0.1.0")
+        with patch.dict(sys.modules, {"megatron_kl0": old_mod}):
+            with self.assertRaisesRegex(ImportError, "0.1.0"):
+                load_megatron_kl0()
+
+        incomplete = types.ModuleType("megatron_kl0")
+        incomplete.__version__ = "0.2.0"
+        incomplete.KL0Config = SimpleNamespace
+        with patch.dict(sys.modules, {"megatron_kl0": incomplete}):
+            with self.assertRaisesRegex(ImportError, "missing top-level symbol"):
+                load_megatron_kl0()
+
+        bad_engine_mod, *_ = self._make_stub_module(version="0.2.0")
+        bad_engine_mod.KL0Engine = type("BrokenEngine", (), {"open": lambda self: None})
+        with patch.dict(sys.modules, {"megatron_kl0": bad_engine_mod}):
+            with self.assertRaisesRegex(ImportError, "missing method"):
+                load_megatron_kl0()
+
+        # Metadata version mismatch is caught when __version__ is unset on an on-disk module.
+        no_ver_mod, *_ = self._make_stub_module(version=None)
+        no_ver_mod.__file__ = "/fake/site-packages/megatron_kl0/__init__.py"
+        with patch.dict(sys.modules, {"megatron_kl0": no_ver_mod}):
+            with patch("importlib.metadata.version", return_value="0.1.0"):
+                with self.assertRaisesRegex(ImportError, "0.1.0"):
+                    load_megatron_kl0()
+
+    def test_base_package_works_without_megatron_kl0_or_torch(self):
         # Disable site packages and the caller's PYTHONPATH in the child.
         code = """
 import sys
 sys.path.insert(0, sys.argv[1])
 import slime_kl0
+from slime_kl0.backends.megatron import load_megatron_kl0
+from slime_kl0.integrations.slime import configure_kl0, from_sample
 assert 'torch' not in sys.modules
-from slime_kl0.megatron.rollout.backends import run_rollout
-from slime_kl0.megatron.training.step import run_train_step
+assert 'megatron_kl0' not in sys.modules
+try:
+    load_megatron_kl0()
+except ImportError as exc:
+    assert '0.2.0' in str(exc), str(exc)
+else:
+    raise AssertionError('expected ImportError without megatron_kl0')
 """
         subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(ROOT / "src")], check=True)
 

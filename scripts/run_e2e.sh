@@ -1,6 +1,6 @@
 #!/bin/bash
-# Modified for Slime-KL0.
-# Public reproducible end-to-end rollout + training benchmark & strict-KL0 verifier.
+# Reproducible end-to-end rollout + training benchmark and strict-KL0 verifier.
+# Requires megatron-kl0[runtime]==0.2.0.
 # Supports ROLLOUT_BACKEND=piecewise_graph | batched_eager | seq | native_train.
 set -euo pipefail
 
@@ -19,7 +19,9 @@ fi
 mkdir -p "$RUN_DIR"
 
 export CUDA_VISIBLE_DEVICES="$GPUS"
-export PYTHONPATH="$REPO_ROOT/src:${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
+export PYTHONPATH="$REPO_ROOT/src:${MEGATRON_KL0_ROOT:+$MEGATRON_KL0_ROOT/src:}${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
+
+python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
 
 # Transport / runtime environment
 export NCCL_IB_DISABLE=1
@@ -66,7 +68,7 @@ torchrun \
   --master-addr=127.0.0.1 \
   --master-port="${PORT:-39741}" \
   --nproc-per-node="${NPROC:-4}" \
-  -m slime_kl0.megatron.bench.e2e "${MODEL_ARGS[@]}" \
+  -m megatron_kl0.bench.e2e "${MODEL_ARGS[@]}" \
   --debug-train-only --actor-num-nodes 1 --actor-num-gpus-per-node "${NPROC:-4}" \
   --hf-checkpoint "$HF_CHECKPOINT" --megatron-to-hf-mode raw --seed 42 \
   --prompt-data "$PROMPT_DATA" --input-key prompt --label-key label \

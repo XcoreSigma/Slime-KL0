@@ -20,3 +20,16 @@ jobs:
           for file in scripts/*.sh; do bash -n "$file"; done
           slime-kl0 audit --backend megatron examples/megatron.jsonl
           slime-kl0 audit --backend sglang examples/sglang.jsonl
+          python -B - <<'PY'
+          import sys
+          import slime_kl0
+          from slime_kl0.backends.megatron import load_megatron_kl0
+
+          assert "torch" not in sys.modules and "megatron_kl0" not in sys.modules
+          try:
+              load_megatron_kl0()
+          except ImportError as exc:
+              assert "0.2.0" in str(exc), str(exc)
+          else:
+              raise SystemExit("expected ImportError when megatron-kl0 is absent")
+          PY
