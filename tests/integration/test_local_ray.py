@@ -15,7 +15,7 @@ class LocalRayTests(unittest.TestCase):
         import ray
         from slime_kl0.integrations.slime.entrypoint import (
             bind_shared_actors,
-            generate_shared_rollout,
+            configure_kl0,
             unbind_shared_actors,
         )
 
@@ -53,7 +53,9 @@ class LocalRayTests(unittest.TestCase):
         def manager(args):
             samples = [[SimpleNamespace(index=i, tokens=[i + 1], rollout_id=None)] for i in range(3)]
             source = SimpleNamespace(get_samples=lambda n: samples)
-            output = generate_shared_rollout(args, 0, source)
+            from importlib import import_module
+            module, name = args.rollout_function_path.rsplit(".", 1)
+            output = getattr(import_module(module), name)(args, 0, source)
             return os.getpid(), [group[0] for group in output.samples]
 
         self.assertFalse(ray.is_initialized(), "use a fresh Python process for this test")
@@ -69,6 +71,7 @@ class LocalRayTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             name = "kl0-test-" + uuid4().hex
             args = SimpleNamespace(
+                kl0_backend="megatron",
                 kl0_actor_registry_name=name,
                 kl0_trace_dir=tmp,
                 rollout_num_gpus=0,
@@ -76,6 +79,7 @@ class LocalRayTests(unittest.TestCase):
                 rollout_batch_size=3,
                 rollout_max_response_len=1,
             )
+            configure_kl0(args)
             actors = [Actor.remote(), Actor.remote()]
             bind_shared_actors(actors, registry_name=name)
             try:

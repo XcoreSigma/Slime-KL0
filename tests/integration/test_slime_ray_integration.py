@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from slime_kl0 import Trace, compare
-from slime_kl0.backends.shared import (
+from slime_kl0.backends.megatron import (
     CollectiveSyncError,
     SharedGenerationError,
     SharedMegatronSession,
@@ -260,6 +260,8 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
         apply_trace_to_sample(sample, trace, rollout_id=2, tokenizer=tok, stop_reason="eos")
         self.assertIsNone(sample.rollout_id)
         self.assertEqual(sample.metadata["kl0_rollout_id"], 2)
+        self.assertEqual(sample.metadata["kl0_backend"], "megatron")
+        self.assertEqual(sample.metadata["kl0_engine_mode"], "single")
         self.assertEqual(sample.status, _FakeSample.Status.COMPLETED)
         self.assertEqual(sample.response, "tok:[20, 21]")
         self.assertEqual(sample.metadata["kl0_weight_version"], "3")
@@ -409,8 +411,8 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
                     rollout_max_response_len=3,
                     kl0_run_dir=str(tmp_dir),
                     kl0_config=KL0Config(),
-                    kl0_strict_audit=strict_audit,
-                    kl0_shared_mode=True,
+                    kl0_backend="megatron",
+                    kl0_policy="strict" if strict_audit else "report",
                 )
                 actor.init(args, role="actor")
                 actors.append(actor)
@@ -631,6 +633,7 @@ class TestDualEngineAuditOnlyHooks(unittest.TestCase):
         self.assertEqual(json.dumps(rollout_data, sort_keys=True), snapshot_before)
         self.assertEqual(len(recorder.reports), 1)
         rep = recorder.reports[0]
+        self.assertEqual((rep.backend, rep.mode.value), ("sglang", "dual"))
         self.assertEqual((rep.compared_requests, rep.positions, rep.bit_diffs), (2, 4, 1))
         self.assertAlmostEqual(rep.max_abs, 0.125)
         self.assertEqual(rep.first_diff, ("r0-idx0", 1))

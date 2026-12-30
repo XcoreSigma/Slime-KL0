@@ -10,7 +10,9 @@ class AuditPolicy(str, Enum):
     REPORT = "report"
 
 
-def resolve_policy(backend: Backend, policy: str | None = None) -> AuditPolicy:
+def resolve_policy(backend: Backend | str, policy: str | None = None) -> AuditPolicy:
+    backend = Backend(backend)
+    backend.require_available()
     if policy is not None:
         return AuditPolicy(policy)
-    return AuditPolicy.STRICT if backend is Backend.SHARED_MEGATRON else AuditPolicy.REPORT
+    return AuditPolicy.STRICT if backend is Backend.MEGATRON else AuditPolicy.REPORT

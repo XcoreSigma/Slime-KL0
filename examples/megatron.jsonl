@@ -1,0 +1,2 @@
+{"backend":"megatron","rollout":{"request_id":"r1","weight_version":"0","tokens":[1,25,67,8],"logprobs":[-0.25,-1.5]},"training":{"request_id":"r1","weight_version":"0","tokens":[1,25,67,8],"logprobs":[-0.25,-1.5]}}
+{"backend":"megatron","rollout":{"request_id":"r2","weight_version":"1","tokens":[1,18,9],"logprobs":[-0.75]},"training":{"request_id":"r2","weight_version":"1","tokens":[1,18,9],"logprobs":[-0.75]}}

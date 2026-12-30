@@ -15,7 +15,7 @@ except ImportError:
 
 def _worker(rank, root):
     from slime_kl0.integrations.slime.dual_engine import audit_batch, capture_sample
-    from slime_kl0.backends.shared import coordinate_preflight, CollectiveSyncError
+    from slime_kl0.backends.megatron import coordinate_preflight, CollectiveSyncError
 
     dist.init_process_group(
         "gloo",

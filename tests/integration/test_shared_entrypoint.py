@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from slime_kl0.backends.shared import CollectiveSyncError
+from slime_kl0.backends.megatron import CollectiveSyncError
 from slime_kl0.integrations.slime import entrypoint
 from slime_kl0.integrations.slime.entrypoint import (
     DEFAULT_ACTOR_REGISTRY_NAMESPACE,
@@ -267,7 +267,8 @@ def _valid_args(tmp_dir: Path, **overrides) -> SimpleNamespace:
         rollout_temperature=1,
         get_mismatch_metrics=True,
         kl0_enable_train_audit=True,
-        kl0_strict_audit=True,
+        kl0_backend="megatron",
+        kl0_policy="strict",
         kl0_trace_dir=str(tmp_dir / "traces"),
         kl0_run_dir=str(tmp_dir / "run"),
         kl0_config=KL0Config(),
@@ -505,6 +506,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                     reports = actor.get_kl0_state()["audit_reports"]
                     self.assertEqual([r.weight_version for r in reports], ["0", "1"])
                     self.assertTrue(all(r.exact for r in reports))
+                    self.assertTrue(all(r.backend == "megatron" and r.mode.value == "single" for r in reports))
 
                 # Unconditional cross-verification: EVEN IF batch carries weight_versions,
                 # tampering with logprobs or weight_versions fails closed when trace_dir is set!

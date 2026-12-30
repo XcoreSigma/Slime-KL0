@@ -7,6 +7,8 @@ from .dual_engine import (
     make_rollout_data_postprocess_hook,
     make_rollout_sample_hook,
 )
+from .entrypoint import configure_kl0
+from .options import add_kl0_arguments
 from .samples import (
     apply_trace_to_sample,
     extract_prompt_tokens,
@@ -37,7 +39,9 @@ __all__ = [
     "RolloutAuditReport",
     "SharedAuditError",
     "SharedMegatronActorMixin",
+    "add_kl0_arguments",
     "apply_trace_to_sample",
+    "configure_kl0",
     "create_shared_megatron_actor_cls",
     "extract_prompt_tokens",
     "from_sample",

@@ -9,7 +9,7 @@ import importlib.util
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ..audit import Trace
+from ...audit import Trace
 
 if TYPE_CHECKING:
     from slime_kl0.megatron import KL0Config

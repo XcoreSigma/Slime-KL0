@@ -10,7 +10,10 @@ from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...audit.distributed import synchronized_audit
+from ...backends import Backend, EngineMode
 from ...backends.sglang import from_response as sglang_from_response
+from ...config import AuditPolicy
+from .options import backend_policy
 from .samples import _batch_ids, _identifier, _response, _to_python_list, _version, from_sample
 
 
@@ -35,6 +38,10 @@ class DualEngineAuditReport:
     version_mismatches: tuple[tuple[str, str, str], ...] = ()
     in_transit_mutations: tuple[str, ...] = ()
     per_request: dict[str, AuditResult] = field(default_factory=dict)
+
+    @property
+    def mode(self) -> EngineMode:
+        return Backend(self.backend).mode
 
     @property
     def exact(self) -> bool:
@@ -326,6 +333,7 @@ def capture_sample(args, sample, *, rollout_id=None, evaluation=False):
     from .evidence import save_sample
 
     if not evaluation:
+        backend_policy(args, Backend.SGLANG)
         save_sample(getattr(args, "kl0_trace_dir", None), rollout_id, sample)
     return sample
 
@@ -336,13 +344,11 @@ def audit_batch(args, rollout_id, rollout_data):
     from tempfile import TemporaryDirectory
     import os
 
-    from ...backends import Backend
-    from ...config import AuditPolicy, resolve_policy
     from .evidence import load_batch
 
+    policy = backend_policy(args, Backend.SGLANG)
     directory = getattr(args, "kl0_trace_dir", None)
     batch = load_batch(directory, rollout_id, rollout_data)
-    policy = resolve_policy(Backend.SGLANG, getattr(args, "kl0_audit_policy", None))
     rank = getattr(args, "rank", None)
     if type(rank) is not int or rank < 0:
         raise ValueError("expected an explicit global training rank")

@@ -23,6 +23,9 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ...backends import Backend, EngineMode
+from ...config import AuditPolicy
+from .options import backend_policy
 from .shared_actor import (
     audit_shared_rollout_data,
     create_shared_megatron_actor_cls,
@@ -32,11 +35,47 @@ from .shared_actor import (
 SHARED_ROLLOUT_FUNCTION_PATH = "slime_kl0.integrations.slime.entrypoint.generate_shared_rollout"
 SHARED_POSTPROCESS_HOOK_PATH = "slime_kl0.integrations.slime.entrypoint.shared_rollout_postprocess"
 DEFAULT_ACTOR_REGISTRY_NAMESPACE = "slime_kl0"
+_SGLANG_SAMPLE_HOOK = "slime_kl0.integrations.slime.dual_engine.capture_sample"
+_SGLANG_REPLAY_HOOK = "slime_kl0.integrations.slime.dual_engine.audit_batch"
 
 # Explicit in-process registry used ONLY when ``use_ray=False`` (CPU tests / single-process doubles).
 _LOCAL_ACTOR_REGISTRIES: dict[tuple[str, str], tuple[Any, ...]] = {}
 # Strong references to Ray named registry actor handles kept alive until ``unbind_shared_actors()``.
 _RAY_REGISTRY_HANDLES: dict[tuple[str, str], Any] = {}
+
+
+def configure_kl0(args: Any) -> Callable:
+    """Set up rollout hooks before manager creation and return the training factory."""
+    backend = Backend(args.kl0_backend)
+    policy = backend_policy(args, backend)
+    postprocess = getattr(args, "rollout_data_postprocess_path", None)
+    if backend.mode is EngineMode.SINGLE:
+        validate_shared_ray_args(args)
+        if postprocess == _SGLANG_REPLAY_HOOK or getattr(args, "rollout_sample_hook_path", None):
+            raise ValueError("the Megatron rollout cannot run SGLang hooks")
+        current = getattr(args, "rollout_function_path", None)
+        if current not in (None, "slime.rollout.sglang_rollout.generate_rollout", SHARED_ROLLOUT_FUNCTION_PATH):
+            raise ValueError("cannot replace a custom rollout function with the Megatron backend")
+        args.rollout_function_path = SHARED_ROLLOUT_FUNCTION_PATH
+        create_models = create_shared_training_models
+    else:
+        if getattr(args, "rollout_function_path", None) == SHARED_ROLLOUT_FUNCTION_PATH:
+            raise ValueError("SGLang requires its own rollout function")
+        if not getattr(args, "get_mismatch_metrics", False):
+            raise ValueError("SGLang audit requires --get-mismatch-metrics")
+        if not str(getattr(args, "kl0_trace_dir", None) or "").strip():
+            raise ValueError("SGLang audit requires args.kl0_trace_dir")
+        if postprocess not in (None, _SGLANG_REPLAY_HOOK):
+            raise ValueError("cannot replace an existing rollout data postprocess hook")
+
+        from slime.ray.placement_group import create_training_models as create_models
+
+        hooks = list(getattr(args, "rollout_sample_hook_path", None) or [])
+        args.rollout_sample_hook_path = [_SGLANG_SAMPLE_HOOK] + [h for h in hooks if h != _SGLANG_SAMPLE_HOOK]
+        args.rollout_data_postprocess_path = _SGLANG_REPLAY_HOOK
+
+    args.kl0_policy = policy.value
+    return create_models
 
 
 def _handles_use_ray(handles: Sequence[Any]) -> bool:
@@ -54,6 +93,7 @@ def validate_shared_ray_args(
     Explicitly fails closed on unsupported offload, release, eval, async, critic, or external
     SGLang combinations instead of silently falling back or skipping pre-update audits.
     """
+    backend_policy(args, Backend.MEGATRON)
     if getattr(args, "offload_train", False):
         raise NotImplementedError("shared Megatron KL0 does not support --offload-train")
     if getattr(args, "offload_rollout", False):
@@ -268,7 +308,6 @@ def create_shared_training_models(
             f"namespace {namespace!r} does not match args.kl0_actor_registry_namespace {resolved_ns!r}; "
             "configure args.kl0_actor_registry_namespace before create_rollout_manager(args, ...)"
         )
-    args.kl0_shared_mode = True
 
     factory = create_training_models_fn
     if factory is None:
@@ -339,7 +378,7 @@ def shared_rollout_postprocess(args: Any, rollout_id: int, rollout_data: Mapping
         rollout_id=int(rollout_id),
         rank=int(getattr(args, "rank", 0) or 0),
         weight_version=str(version),
-        strict=bool(getattr(args, "kl0_strict_audit", True)),
+        strict=backend_policy(args, Backend.MEGATRON) is AuditPolicy.STRICT,
         trace_dir=getattr(args, "kl0_trace_dir", None),
     )
 
@@ -349,6 +388,7 @@ __all__ = [
     "SHARED_POSTPROCESS_HOOK_PATH",
     "SHARED_ROLLOUT_FUNCTION_PATH",
     "bind_shared_actors",
+    "configure_kl0",
     "create_shared_training_models",
     "extract_actor_handles",
     "generate_shared_rollout",

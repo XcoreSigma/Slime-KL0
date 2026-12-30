@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from ...backends.shared import CollectiveSyncError, coordinate_preflight
+from ...backends.megatron import CollectiveSyncError, coordinate_preflight
 
 
 @dataclass(frozen=True)

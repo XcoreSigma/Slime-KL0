@@ -8,11 +8,21 @@ Slime-KL0 is an independent project for [slime](https://github.com/THUDM/slime).
 It includes its own shared Megatron execution code. The audit tools run on a CPU
 with Python 3.10 or later and have no third-party dependencies.
 
-| Rollout and training | Available today | Audit policy |
-| --- | --- | --- |
-| Shared Megatron | Standalone scripts and a synchronous Ray actor adapter | Fail on any differing token |
-| SGLang + Megatron | Capture original samples and audit Megatron replay across processes | Report differences |
-| vLLM + Megatron | Planned | No adapter yet |
+## Choose a rollout backend
+
+Megatron handles training in both architectures. The rollout backend
+determines the engine mode automatically.
+
+| Backend | Engine mode | Rollout and training | Default audit policy |
+| --- | --- | --- | --- |
+| `megatron` | Single-engine | Share one Megatron model instance with no cross-engine weight transfer | `strict` |
+| `sglang` | Dual-engine | SGLang generates responses and Megatron replays them after slime synchronizes weights | `report` |
+| `vllm` | Dual-engine | Planned vLLM adapter | Unavailable |
+
+A [slime driver with KL0 enabled](docs/integration.md#selecting-a-backend-in-slime)
+accepts `--kl0-backend megatron` or `--kl0-backend sglang`. Add
+`--kl0-policy strict` to stop on drift or `--kl0-policy report` to record
+it and continue. Both policies require complete, aligned evidence.
 
 The adapters have CPU integration tests with local Ray processes and synthetic
 model outputs. GPU training through Ray and live SGLang synchronization still
@@ -25,11 +35,11 @@ From the repository root in an activated Python environment, run
 
 ```bash
 python -m pip install -e .
-slime-kl0 audit --backend shared_megatron examples/shared.jsonl
+slime-kl0 audit --backend megatron examples/megatron.jsonl
 slime-kl0 audit --backend sglang examples/sglang.jsonl
 ```
 
-Both examples are synthetic. The shared example matches at all three positions.
+Both examples are synthetic. The Megatron example matches at all three positions.
 The SGLang example deliberately differs at one of two positions by 0.125.
 Select `--policy strict` to exit with code 1 on any difference or
 `--policy report` to report differences and continue. Both policies reject
@@ -60,12 +70,12 @@ upstream checks and use `slime-kl0 layerwise` to locate a mismatch.
 
 Use a compatible slime and Megatron-LM environment with PyTorch, Triton,
 Transformer Engine, FLA, TileLang and the GLM-5.3-Flash model plugin.
-The `shared` extra installs small Python utilities. Supply the GPU stack
+The `megatron` extra installs small Python utilities. Supply the GPU stack
 separately. Use four available H200 GPUs, a four-layer GLM-5.3-Flash
 checkpoint and a new output directory.
 
 ```bash
-python -m pip install -e '.[shared]'
+python -m pip install -e '.[megatron]'
 SLIME_ROOT=/path/to/slime MEGATRON_ROOT=/path/to/Megatron-LM \
 GPUS=0,1,2,3 HF_CHECKPOINT=/path/to/checkpoint \
 PROMPT_DATA=/path/to/prompts.jsonl RUN_DIR=/path/to/new-run \

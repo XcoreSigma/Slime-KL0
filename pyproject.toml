@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
-shared = ["blake3", "numpy", "safetensors"]
+megatron = ["blake3", "numpy", "safetensors"]
 
 [project.scripts]
 slime-kl0 = "slime_kl0.cli:main"

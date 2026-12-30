@@ -1,6 +1,7 @@
 """KL0 for slime. Importing the audit API requires no ML runtime."""
 
 from .audit import AuditResult, Trace, compare
-from .backends import Backend
+from .backends import Backend, EngineMode
+from .config import AuditPolicy
 
-__all__ = ["AuditResult", "Backend", "Trace", "compare"]
+__all__ = ["AuditPolicy", "AuditResult", "Backend", "EngineMode", "Trace", "compare"]

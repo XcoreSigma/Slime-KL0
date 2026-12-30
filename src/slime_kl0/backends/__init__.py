@@ -1,16 +1,21 @@
-"""Choose the rollout provider independently of Megatron's local decode algorithm."""
+"""Rollout providers and the engine architecture each provider uses."""
 
 from enum import Enum
 
 
+class EngineMode(str, Enum):
+    SINGLE = "single"
+    DUAL = "dual"
+
+
 class Backend(str, Enum):
-    SHARED_MEGATRON = "shared_megatron"
+    MEGATRON = "megatron"
     SGLANG = "sglang"
     VLLM = "vllm"
 
     @property
-    def mode(self) -> str:
-        return "shared" if self is Backend.SHARED_MEGATRON else "separate"
+    def mode(self) -> EngineMode:
+        return EngineMode.SINGLE if self is Backend.MEGATRON else EngineMode.DUAL
 
     def require_available(self) -> None:
         if self is Backend.VLLM:

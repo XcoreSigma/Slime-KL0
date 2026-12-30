@@ -4,10 +4,48 @@ The application owns the training loop, rewards, optimizer and version
 assignments. Each rollout provider supplies original samples. The auditor
 checks them against a separate training observation before the next update.
 
+## Selecting a backend in slime
+
+Register the two KL0 flags in the application's slime driver. The upstream
+launcher only recognizes them after the driver registers `add_kl0_arguments`.
+Configure the backend before creating the rollout manager, which copies the
+arguments into a separate process.
+
+```python
+from slime.utils.arguments import parse_args
+from slime_kl0 import Backend, EngineMode
+from slime_kl0.integrations.slime import add_kl0_arguments, configure_kl0
+
+args = parse_args(add_custom_arguments=add_kl0_arguments)
+args.kl0_trace_dir = trace_directory  # private shared directory for this job
+backend = Backend(args.kl0_backend)
+if backend.mode is EngineMode.SINGLE:
+    args.kl0_actor_registry_name = job_name
+    args.kl0_tokenizer = tokenizer
+    args.kl0_reward_fn = reward_fn
+create_models = configure_kl0(args)
+```
+
+The application supplies the directory, job name, tokenizer and reward function.
+Keep the driver's placement and manager setup. At the existing model creation
+call, use `actor_model, critic_model = create_models(args, pgs, rollout_manager)`.
+For `--kl0-backend megatron` this selects the shared actor subclass. For
+`--kl0-backend sglang` it preserves slime's training factory and attaches
+the capture and replay hooks. The adapter rejects conflicting custom hooks.
+See the backend-specific requirements below.
+
+Use `--kl0-policy strict` or `--kl0-policy report` to override the backend
+default. This changes how the job handles differences. Engine mode always
+follows the selected backend. The offline `slime-kl0 audit` command accepts
+the same two flags and their shorter forms `--backend` and `--policy`.
+
 ## Audit contract
 
-Each line in [the shared example](../examples/shared.jsonl) contains a
+Each line in [the Megatron example](../examples/megatron.jsonl) contains a
 `backend` and two independently collected objects, `rollout` and `training`.
+Use `megatron` or `sglang` for the backend. The audit reports `mode` as
+`single` or `dual`, respectively. An optional input `mode` must agree with
+the selected backend.
 
 | Field on each object | Meaning |
 | --- | --- |
@@ -37,7 +75,7 @@ generation, training replay and optimizer steps. Enter it once per actor,
 without a second installation on the same model.
 
 ```python
-from slime_kl0.backends.shared import shared_megatron
+from slime_kl0.backends.megatron import shared_megatron
 from slime_kl0.megatron import KL0Config
 
 with shared_megatron(ctx, KL0Config.from_env()) as generate:
@@ -53,8 +91,8 @@ validation and failures across ranks in the caller. The fixed-length adapter
 requires TP=1, temperature 1 and unfiltered sampling. It restores model mode on
 return.
 
-`shared_megatron` identifies the rollout provider. Within the provider,
-`ROLLOUT_BACKEND` selects `seq`, `batched_eager` or `piecewise_graph`.
+`shared_megatron()` manages the shared instance for the `megatron` backend.
+Within Megatron, `ROLLOUT_BACKEND` selects `seq`, `batched_eager` or `piecewise_graph`.
 `native_train` is a training-only benchmark without sampled evidence.
 
 ## Passing evidence between processes
@@ -87,34 +125,15 @@ with slime's synchronous, actor-only training loop. Set
 `--get-mismatch-metrics`. Use object-store transport and TP, PP and CP of one.
 Leave evaluation, release-train and asynchronous rollout disabled.
 
-Configure the driver **before** slime copies the arguments into
-`create_rollout_manager`. Provide a unique registry name per job, a shared
-trace directory, a tokenizer for text prompts and a synchronous reward
-function that accepts `(args, sample)`. The following is a driver excerpt.
-The application supplies the variables on the right.
-
-```python
-from slime_kl0.integrations.slime.entrypoint import (
-    SHARED_ROLLOUT_FUNCTION_PATH, create_shared_training_models,
-    unbind_shared_actors, validate_shared_ray_args,
-)
-
-args.kl0_actor_registry_name = job_name
-args.kl0_trace_dir = trace_directory
-args.kl0_tokenizer = tokenizer
-args.kl0_reward_fn = reward_fn
-args.rollout_function_path = SHARED_ROLLOUT_FUNCTION_PATH
-validate_shared_ray_args(args, require_rollout_function_path=True)
-```
-
-In the driver, use `create_shared_training_models(args, pgs, rollout_manager)`
-at the existing `create_training_models` call. The wrapper creates the actor
-subclass, binds the actor group and installs the pre-update audit. Leave
+Use a unique actor registry name per job, a tokenizer for text prompts
+and a synchronous reward function that accepts `(args, sample)`.
+The shared training factory binds the actor group and installs the
+pre-update audit. Leave
 `rollout_data_postprocess_path` unset for this built-in audit. Keep slime's
 `update_weights()` calls. After training, this call advances the shared
 version across the ranks and allows another rollout on the same model.
-Call `close_kl0()` on each actor before shutdown and
-`unbind_shared_actors(job_name)` from the driver during cleanup.
+Call `close_kl0()` on each actor before shutdown. During driver cleanup,
+call `unbind_shared_actors(job_name)` from `slime_kl0.integrations.slime.entrypoint`.
 
 Fixed generation pads uneven ranks and removes dummy results. With
 `args.kl0_continuous_batching = True`, set `args.kl0_slot_capacity` and
@@ -123,8 +142,10 @@ Discard the affected actor group after a collective failure.
 
 ## SGLang and Megatron
 
-Keep slime's existing serving, weight updates and rewards. Use these
-module-level hooks for separate rollout and training processes.
+Keep slime's existing serving, weight updates and rewards. Set
+`--get-mismatch-metrics` for independent replay. The driver above registers
+both hooks automatically. To wire them manually in an existing driver,
+use the following slime options.
 
 ```text
 --get-mismatch-metrics
@@ -143,7 +164,7 @@ The [hooks](../src/slime_kl0/integrations/slime/dual_engine.py) publish
 `rollout-<id>/rank-<rank>.jsonl` once per rank per rollout. Missing evidence,
 masked responses, version skew and altered rollout data raise errors.
 The default policy writes numerical differences for inspection. Set
-`args.kl0_audit_policy = "strict"` to raise after writing differences.
+`args.kl0_policy = "strict"` to raise after writing differences.
 The driver must propagate worker failures to the entire group.
 
 ```bash

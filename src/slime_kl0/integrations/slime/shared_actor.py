@@ -11,8 +11,11 @@ from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...audit.distributed import synchronized_audit
-from ...backends.shared import CollectiveSyncError, SharedMegatronSession, coordinate_preflight
+from ...backends import Backend, EngineMode
+from ...backends.megatron import CollectiveSyncError, SharedMegatronSession, coordinate_preflight
+from ...config import AuditPolicy
 from .evidence import load_batch, save_sample
+from .options import backend_policy
 from .samples import (
     apply_trace_to_sample,
     extract_prompt_tokens,
@@ -49,6 +52,10 @@ class RolloutAuditReport:
     max_abs: float
     first_diff: tuple[str, int] | None
     per_request: dict[str, AuditResult] = field(default_factory=dict)
+
+    @property
+    def mode(self) -> EngineMode:
+        return Backend(self.backend).mode
 
     @property
     def exact(self) -> bool:
@@ -216,7 +223,7 @@ def audit_shared_rollout_data(
     rank: int,
     weight_version: str | int,
     strict: bool = True,
-    backend: str = "shared_megatron",
+    backend: str = Backend.MEGATRON.value,
     trace_dir: str | Path | None = None,
 ) -> RolloutAuditReport:
     """Compare original rollout logprobs against pre-update trainer logprobs in ``rollout_data``.
@@ -227,6 +234,8 @@ def audit_shared_rollout_data(
     When ``trace_dir`` is omitted (unit tests passing ``weight_versions`` directly), fails
     closed if ``weight_versions`` is missing.
     """
+    if Backend(backend) is not Backend.MEGATRON:
+        raise ValueError("the shared actor requires the megatron backend")
     data = rollout_data
     if trace_dir is not None:
         if not str(trace_dir).strip():
@@ -351,8 +360,6 @@ class SharedMegatronActorMixin:
         self._kl0_session = session
         self._kl0_pending_version_bump = False
         self._kl0_audit_reports: list[RolloutAuditReport] = []
-        self._kl0_strict_audit = bool(getattr(args, "kl0_strict_audit", True))
-        self._kl0_shared_mode = bool(getattr(args, "kl0_shared_mode", True))
         self._kl0_last_trained_rollout_id: int | None = None
 
     def init(
@@ -364,6 +371,7 @@ class SharedMegatronActorMixin:
     ) -> int | None:
         if role == "actor" and not getattr(args, "debug_rollout_only", False):
             _reject_unsupported_actor_modes(args)
+            self._kl0_policy = backend_policy(args, Backend.MEGATRON)
         start_rollout_id = super().init(args, role, with_ref, with_opd_teacher)
         self._kl0_session = None
         self._kl0_audit_reports = []
@@ -378,7 +386,7 @@ class SharedMegatronActorMixin:
             if getattr(args, "kl0_enable_train_audit", True):
                 audit_hook = make_shared_rollout_postprocess_hook(
                     self._kl0_audit_reports,
-                    strict=self._kl0_strict_audit,
+                    strict=self._kl0_policy is AuditPolicy.STRICT,
                     rank_getter=lambda: self._kl0_ctx.rank,
                     version_getter=lambda _rid, _data: str(self._kl0_session.weight_version),
                     trace_dir=getattr(args, "kl0_trace_dir", None),
@@ -501,7 +509,7 @@ class SharedMegatronActorMixin:
         mutating any rank's bound version so partial rank failure never leaves versions skewed.
         """
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
-        if session is None or not getattr(self, "_kl0_shared_mode", False):
+        if session is None:
             return super().update_weights()
 
         current_version = str(session.weight_version) if session.weight_version is not None else ""
@@ -735,7 +743,6 @@ def make_shared_rollout_fn(
                 rollout_id=int(rollout_id),
                 tokenizer=tokenizer,
                 stop_reason=stop_reason,
-                backend="shared_megatron",
             )
             if resolved_trace_dir is not None:
                 save_sample(resolved_trace_dir, int(rollout_id), sample)

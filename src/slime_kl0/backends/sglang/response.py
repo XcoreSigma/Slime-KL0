@@ -2,7 +2,7 @@
 
 from collections.abc import Mapping, Sequence
 
-from ..audit import Trace
+from ...audit import Trace
 
 
 def from_response(

@@ -13,12 +13,18 @@ EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 
 
 class PolicyTests(unittest.TestCase):
+    def test_string_backend_defaults(self):
+        self.assertIs(resolve_policy("megatron"), AuditPolicy.STRICT)
+        self.assertIs(resolve_policy("sglang"), AuditPolicy.REPORT)
+        with self.assertRaises(ValueError):
+            resolve_policy("other", "report")
+
     def test_independent_policy(self):
-        for backend in (Backend.SHARED_MEGATRON, Backend.SGLANG):
+        for backend in (Backend.MEGATRON, Backend.SGLANG):
             for policy in AuditPolicy:
                 self.assertEqual(resolve_policy(backend, policy.value), policy)
         self.assertFalse(
-            audit_file(EXAMPLES / "shared.jsonl", Backend.SHARED_MEGATRON, policy="report")["strict"]
+            audit_file(EXAMPLES / "megatron.jsonl", Backend.MEGATRON, policy="report")["strict"]
         )
         self.assertTrue(audit_file(EXAMPLES / "sglang.jsonl", Backend.SGLANG, policy="strict")["strict"])
         with self.assertRaises(ValueError):
@@ -26,7 +32,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_report_still_rejects_wrong_backend(self):
         with self.assertRaises(ValueError):
-            audit_file(EXAMPLES / "shared.jsonl", Backend.SGLANG, policy="report")
+            audit_file(EXAMPLES / "megatron.jsonl", Backend.SGLANG, policy="report")
 
 
 @unittest.skipUnless(importlib.util.find_spec("torch"), "requires PyTorch")

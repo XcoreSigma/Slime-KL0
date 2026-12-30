@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ...audit import Trace
+from ...backends import Backend
 
 if TYPE_CHECKING:
     from slime.utils.types import Sample
@@ -105,10 +106,12 @@ def apply_trace_to_sample(
     tokenizer: Any = None,
     stop_reason: str | None = None,
     status: Any = None,
-    backend: str = "shared_megatron",
+    backend: str = Backend.MEGATRON.value,
     extra_metadata: Mapping[str, Any] | None = None,
 ) -> Any:
     """Backfill a slime ``Sample`` with original rollout tokens, logprobs, and version metadata."""
+    provider = Backend(backend)
+    provider.require_available()
     resp_len = len(trace.logprobs)
     resp_tokens = list(trace.tokens[-resp_len:])
 
@@ -132,17 +135,18 @@ def apply_trace_to_sample(
     meta = getattr(sample, "metadata", None)
     if not isinstance(meta, dict):
         meta = {}
+    if extra_metadata:
+        meta.update(dict(extra_metadata))
     # slime groups loss denominators by Sample.rollout_id (one execution).
     # A training iteration can contain many independent executions.
     if rollout_id is not None:
         meta["kl0_rollout_id"] = rollout_id
     meta["kl0_request_id"] = trace.request_id
     meta["kl0_weight_version"] = trace.weight_version
-    meta["kl0_backend"] = backend
+    meta["kl0_backend"] = provider.value
+    meta["kl0_engine_mode"] = provider.mode.value
     if stop_reason is not None:
         meta["kl0_stop_reason"] = stop_reason
-    if extra_metadata:
-        meta.update(dict(extra_metadata))
     sample.metadata = meta
     return sample
 

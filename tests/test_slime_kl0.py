@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 from slime_kl0 import Backend, Trace, compare
 from slime_kl0.backends.sglang import from_response
-from slime_kl0.backends.shared import shared_megatron
+from slime_kl0.backends.megatron import shared_megatron
 from slime_kl0.cli import main
 from slime_kl0.integrations.slime import from_sample
 from slime_kl0.megatron import KL0Config
@@ -78,24 +78,39 @@ class TestAudit(unittest.TestCase):
 
     def test_audit_modes(self):
         examples = ROOT / "examples"
-        code, report = self.invoke(examples / "shared.jsonl", "shared_megatron")
+        code, report = self.invoke(examples / "megatron.jsonl", "megatron")
         self.assertEqual((code, report["positions"], report["exact"], report["strict"]), (0, 3, True, True))
+        self.assertEqual((report["backend"], report["mode"]), ("megatron", "single"))
         code, report = self.invoke(examples / "sglang.jsonl", "sglang")
+        self.assertEqual((report["backend"], report["mode"]), ("sglang", "dual"))
         self.assertEqual((code, report["bit_diffs"], report["max_abs"]), (0, 1, 0.125))
         self.assertEqual(self.invoke(examples / "sglang.jsonl", "sglang", "--strict")[0], 1)
-        self.assertEqual(self.invoke(examples / "sglang.jsonl", "shared_megatron")[0], 2)
+        self.assertEqual(self.invoke(examples / "sglang.jsonl", "megatron")[0], 2)
         with self.assertRaises(NotImplementedError):
             Backend.VLLM.require_available()
 
+    def test_prefixed_cli_flags_and_mode_validation(self):
+        path = ROOT / "examples/sglang.jsonl"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["audit", str(path), "--kl0-backend", "sglang", "--kl0-policy", "strict"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out.getvalue())["mode"], "dual")
+        self.assertEqual(self.invoke(path, "vllm"), (2, None))
+        with TemporaryDirectory() as tmp:
+            wrong = Path(tmp) / "mode.jsonl"
+            wrong.write_text(json.dumps(dict(json.loads(path.read_text()), mode="single")))
+            self.assertEqual(self.invoke(wrong, "sglang", "--policy", "report"), (2, None))
+
     def test_fail_closed(self):
-        line = (ROOT / "examples/sglang.jsonl").read_text().replace('"sglang"', '"shared_megatron"')
+        line = (ROOT / "examples/sglang.jsonl").read_text().replace('"sglang"', '"megatron"')
         with TemporaryDirectory() as directory:
             path = Path(directory) / "pairs.jsonl"
             path.write_text(line)
-            self.assertEqual(self.invoke(path, "shared_megatron")[0], 1)
+            self.assertEqual(self.invoke(path, "megatron")[0], 1)
             for invalid in ("", "{}", line * 2, line + "null", line.replace("-1.5", "NaN")):
                 path.write_text(invalid)
-                self.assertEqual(self.invoke(path, "shared_megatron"), (2, None))
+                self.assertEqual(self.invoke(path, "megatron"), (2, None))
 
 
 class TestShared(unittest.TestCase):

@@ -12,7 +12,6 @@ from .config import AuditPolicy, resolve_policy
 
 
 def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: str | None = None) -> dict:
-    backend.require_available()
     if strict and policy == "report":
         raise ValueError("strict and report are mutually exclusive")
     selected = resolve_policy(backend, "strict" if strict else policy)
@@ -26,6 +25,8 @@ def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: st
                 record = json.loads(line)
                 if record["backend"] != backend.value:
                     raise ValueError("backend does not match selection")
+                if "mode" in record and record["mode"] != backend.mode.value:
+                    raise ValueError("engine mode does not match backend")
                 rollout = Trace(**record["rollout"])
                 training = Trace(**record["training"])
                 result = compare(rollout, training)
@@ -44,7 +45,7 @@ def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: st
         raise ValueError("audit file contains no samples")
     return {
         "backend": backend.value,
-        "mode": backend.mode,
+        "mode": backend.mode.value,
         "strict": selected is AuditPolicy.STRICT,
         "policy": selected.value,
         "requests": len(seen),
@@ -61,9 +62,12 @@ def main(argv=None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     audit = commands.add_parser("audit", help="compare paired JSONL traces")
     audit.add_argument("path", type=Path)
-    audit.add_argument("--backend", choices=[b.value for b in Backend], required=True)
+    audit.add_argument(
+        "--backend", "--kl0-backend", choices=[b.value for b in Backend], required=True,
+        help="Rollout framework. vLLM is reserved for future support.",
+    )
     group = audit.add_mutually_exclusive_group()
-    group.add_argument("--policy", choices=[p.value for p in AuditPolicy])
+    group.add_argument("--policy", "--kl0-policy", choices=[p.value for p in AuditPolicy])
     group.add_argument(
         "--strict",
         action="store_const",

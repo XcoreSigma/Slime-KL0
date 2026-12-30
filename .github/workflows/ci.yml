@@ -18,5 +18,5 @@ jobs:
       - run: python -B -m unittest discover -s tests -v
       - run: |
           for file in scripts/*.sh; do bash -n "$file"; done
-          slime-kl0 audit --backend shared_megatron examples/shared.jsonl
+          slime-kl0 audit --backend megatron examples/megatron.jsonl
           slime-kl0 audit --backend sglang examples/sglang.jsonl
