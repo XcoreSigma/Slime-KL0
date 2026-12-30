@@ -163,12 +163,15 @@ for i in (4, 8):
                 "--kl0-continuous-batching",
                 "--kl0-slot-capacity",
                 "32",
+                "--kl0-eos-token-ids",
+                "154820,154827,154829",
                 "--kl0-allow-stale-versions",
             ]
         )
         self.assertTrue(parsed.kl0_allow_stale_versions)
         self.assertTrue(parsed.kl0_continuous_batching)
         self.assertEqual(parsed.kl0_slot_capacity, 32)
+        self.assertEqual(parsed.kl0_eos_token_ids, "154820,154827,154829")
         self.assertEqual(parsed.kl0_trace_dir, self.args.kl0_trace_dir)
 
         async_args = SimpleNamespace(
@@ -213,12 +216,22 @@ for i in (4, 8):
         with self.assertRaises(FileNotFoundError):
             load_batch(self.args.kl0_trace_dir, 3, batch_data, allow_cross_rollout=False)
 
+        # Mixed batch: 1 stale (diff=0.125) + 1 same-version (exact=0.0).
+        # Stale diff MUST NOT pollute same-version bit_diffs/max_abs, and exact MUST stay False!
         report = audit_batch(async_args, 3, batch_data)
         self.assertEqual(report.compared_requests, 2)
-        self.assertEqual(report.positions, 2)
-        self.assertEqual(report.bit_diffs, 1)
-        self.assertAlmostEqual(report.max_abs, 0.125)
+        self.assertEqual(report.consumed_positions, 2)
+        self.assertEqual(report.same_version_requests, 1)
+        self.assertEqual(report.same_version_positions, 1)
+        self.assertEqual(report.same_version_bit_diffs, 0)
+        self.assertEqual(report.same_version_max_abs, 0.0)
+        self.assertEqual(report.positions, 1)
+        self.assertEqual(report.bit_diffs, 0)
+        self.assertEqual(report.max_abs, 0.0)
         self.assertEqual(report.stale_requests, 1)
+        self.assertEqual(report.stale_positions, 1)
+        self.assertEqual(report.stale_bit_diffs, 1)
+        self.assertAlmostEqual(report.stale_max_abs, 0.125)
         self.assertEqual(report.max_weight_version_lag, 2)
         self.assertAlmostEqual(report.mean_weight_version_lag, 1.0)
         self.assertFalse(report.exact)
@@ -228,10 +241,58 @@ for i in (4, 8):
         self.assertTrue(summary_path.is_file())
         self.assertTrue(jsonl_path.is_file())
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        self.assertEqual(summary["consumed_positions"], 2)
+        self.assertEqual(summary["same_version_positions"], 1)
+        self.assertEqual(summary["same_version_bit_diffs"], 0)
+        self.assertEqual(summary["same_version_max_abs"], 0.0)
+        self.assertEqual(summary["stale_positions"], 1)
+        self.assertEqual(summary["stale_bit_diffs"], 1)
+        self.assertAlmostEqual(summary["stale_max_abs"], 0.125)
+        self.assertTrue(summary["kl0_covered"])
+        self.assertFalse(summary["exact"])
         self.assertEqual(summary["max_weight_version_lag"], 2)
         self.assertEqual(summary["stale_requests"], 1)
         # Only lag==0 pair is exported to strict-schema JSONL.
         self.assertEqual(len(jsonl_path.read_text(encoding="utf-8").splitlines()), 1)
+
+        # All-stale batch (0 same-version samples): same-version fields MUST be unavailable (None),
+        # never reported as 0 bit_diffs / 0.0 max_abs / KL0!
+        s_stale2 = SimpleNamespace(
+            tokens=[13, 14, 15],
+            response_length=2,
+            metadata={},
+            index=15,
+            rollout_log_probs=[-0.5, -0.25],
+            weight_versions=["6"],
+        )
+        capture_sample(async_args, s_stale2, rollout_id=None)
+        stale_only = {
+            "sample_indices": [15],
+            "tokens": [[13, 14, 15]],
+            "response_lengths": [2],
+            "rollout_log_probs": [[-0.5, -0.25]],
+            "log_probs": [[-0.5, -0.25]],
+            "loss_masks": [[1, 1]],
+        }
+        stale_report = audit_batch(async_args, 5, stale_only)
+        self.assertEqual(stale_report.same_version_positions, 0)
+        self.assertIsNone(stale_report.same_version_bit_diffs)
+        self.assertIsNone(stale_report.same_version_max_abs)
+        self.assertEqual(stale_report.stale_positions, 2)
+        self.assertEqual(stale_report.stale_bit_diffs, 0)
+        self.assertEqual(stale_report.stale_max_abs, 0.0)
+        # Even if stale bit_diffs == 0, stale samples MUST NEVER pass exact/KL0!
+        self.assertFalse(stale_report.exact)
+        stale_summary = json.loads(Path(self.args.kl0_trace_dir, "rollout-5/rank-2.summary.json").read_text())
+        self.assertFalse(stale_summary["kl0_covered"])
+        self.assertFalse(stale_summary["exact"])
+        self.assertIsNone(stale_summary["bit_diffs"])
+        self.assertIsNone(stale_summary["max_abs"])
+        self.assertIsNone(stale_summary["same_version_bit_diffs"])
+        self.assertIsNone(stale_summary["same_version_max_abs"])
+        self.assertEqual(stale_summary["stale_positions"], 2)
+        self.assertEqual(stale_summary["consumed_positions"], 2)
+        self.assertFalse(Path(self.args.kl0_trace_dir, "rollout-5/rank-2.jsonl").exists())
 
         # Strict policy is rejected in async mode.
         strict_async_args = SimpleNamespace(**vars(async_args))

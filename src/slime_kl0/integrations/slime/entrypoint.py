@@ -88,6 +88,32 @@ def _resolve_tokenizer(args: Any) -> Any:
     return loaded
 
 
+def _resolve_eos_token_ids(args: Any) -> tuple[int, ...]:
+    raw = getattr(args, "kl0_eos_token_ids", None)
+    if raw is None or raw == "":
+        return ()
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        ids: list[int] = []
+        for part in parts:
+            if not part.isascii() or not part.isdigit():
+                raise ValueError(f"invalid token ID in args.kl0_eos_token_ids: {part!r}")
+            ids.append(int(part))
+        return tuple(ids)
+    if type(raw) is int:
+        if raw < 0:
+            raise ValueError("args.kl0_eos_token_ids entries must be non-negative integers")
+        return (raw,)
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        ids = []
+        for item in raw:
+            if type(item) is not int or item < 0:
+                raise ValueError(f"args.kl0_eos_token_ids entries must be non-negative integers, got {item!r}")
+            ids.append(item)
+        return tuple(ids)
+    raise TypeError(f"unsupported args.kl0_eos_token_ids type: {type(raw).__name__}")
+
+
 def _resolve_reward_fn(args: Any) -> Callable[[Any, Any], float] | None:
     reward_fn = getattr(args, "kl0_reward_fn", None)
     reward_fn_path = getattr(args, "kl0_reward_fn_path", None)
@@ -432,7 +458,7 @@ def generate_shared_rollout(
 
     continuous = bool(getattr(args, "kl0_continuous_batching", False))
     slot_capacity = int(getattr(args, "kl0_slot_capacity", 16))
-    eos_ids = getattr(args, "kl0_eos_token_ids", ()) or ()
+    eos_ids = _resolve_eos_token_ids(args)
     seed_base = int(getattr(args, "seed", 0) or 0)
     tokenizer = _resolve_tokenizer(args)
     reward_fn = _resolve_reward_fn(args)

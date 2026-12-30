@@ -208,11 +208,15 @@ For asynchronous disaggregated rollouts
 (`slime.rollout.fully_async_rollout.generate_rollout_fully_async`), pass
 `--kl0-backend sglang --kl0-policy report --kl0-allow-stale-versions`.
 In this report-only mode, sample evidence is indexed across rollout boundaries
-(`by-index/sample-<idx>.json`) and older integer rollout versions
-(`rollout_ver <= train_ver`) are measured instead of rejected, recording
-`weight_version_lags`, `max_weight_version_lag`, `mean_weight_version_lag` and
-`stale_requests` in `rank-<rank>.summary.json`. Future versions and `--kl0-policy strict`
-remain rejected.
+(`by-index/sample-<idx>.json`). Same-version (`lag == 0`) and stale
+(`0 < lag`, `rollout_ver < train_ver`) samples are accounted separately in
+`rank-<rank>.summary.json` (`same_version_positions`, `same_version_bit_diffs`,
+`same_version_max_abs` vs `stale_positions`, `stale_bit_diffs`, `stale_max_abs`,
+plus `consumed_positions`, `weight_version_lags`, `max_weight_version_lag`,
+`mean_weight_version_lag`, `kl0_covered`). Stale samples are never relabeled or
+counted as KL0; when `same_version_positions == 0`, same-version diff/max_abs
+fields are emitted as `null` (unavailable). Future versions and
+`--kl0-policy strict` remain rejected.
 
 ```bash
 slime-kl0 audit --backend sglang --policy strict /path/to/rollout-0/rank-0.jsonl

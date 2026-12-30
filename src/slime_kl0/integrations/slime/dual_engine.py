@@ -6,9 +6,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+from struct import Struct
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
+
+_FP32 = Struct("!f")
 from ...audit.distributed import synchronized_audit
 from ...backends import Backend, EngineMode
 from ...backends.sglang import from_response as sglang_from_response
@@ -39,6 +42,11 @@ class DualEngineAuditReport:
     in_transit_mutations: tuple[str, ...] = ()
     per_request: dict[str, AuditResult] = field(default_factory=dict)
     weight_version_lags: dict[str, int] = field(default_factory=dict)
+    stale_positions: int = 0
+    stale_bit_diffs: int = 0
+    stale_max_abs: float | None = None
+    stale_first_diff: tuple[str, int] | None = None
+    stale_per_request: dict[str, AuditResult] = field(default_factory=dict)
 
     @property
     def mode(self) -> EngineMode:
@@ -55,14 +63,40 @@ class DualEngineAuditReport:
         return sum(self.weight_version_lags.values()) / len(self.weight_version_lags)
 
     @property
+    def same_version_requests(self) -> int:
+        return len(self.per_request)
+
+    @property
+    def same_version_positions(self) -> int:
+        return self.positions
+
+    @property
+    def same_version_bit_diffs(self) -> int | None:
+        return self.bit_diffs if self.positions > 0 else None
+
+    @property
+    def same_version_max_abs(self) -> float | None:
+        return self.max_abs if self.positions > 0 else None
+
+    @property
     def stale_requests(self) -> int:
-        return sum(1 for lag in self.weight_version_lags.values() if lag > 0)
+        return len(self.stale_per_request) or sum(1 for lag in self.weight_version_lags.values() if lag > 0)
+
+    @property
+    def consumed_requests(self) -> int:
+        return self.compared_requests
+
+    @property
+    def consumed_positions(self) -> int:
+        return self.positions + self.stale_positions
 
     @property
     def exact(self) -> bool:
         return (
             self.positions > 0
             and self.bit_diffs == 0
+            and self.stale_requests == 0
+            and self.stale_positions == 0
             and self.max_weight_version_lag == 0
             and not self.missing_rollout_ids
             and not self.version_mismatches
@@ -70,6 +104,8 @@ class DualEngineAuditReport:
         )
 
     def to_summary_dict(self) -> dict[str, Any]:
+        sv_covered = self.positions > 0
+        st_covered = self.stale_positions > 0
         return {
             "rollout_id": self.rollout_id,
             "rank": self.rank,
@@ -77,11 +113,27 @@ class DualEngineAuditReport:
             "mode": self.mode.value,
             "weight_version": self.weight_version,
             "compared_requests": self.compared_requests,
+            "consumed_requests": self.consumed_requests,
+            "consumed_positions": self.consumed_positions,
             "positions": self.positions,
-            "bit_diffs": self.bit_diffs,
-            "max_abs": self.max_abs,
-            "first_diff": list(self.first_diff) if self.first_diff is not None else None,
+            "bit_diffs": self.bit_diffs if sv_covered else None,
+            "max_abs": self.max_abs if sv_covered else None,
+            "first_diff": list(self.first_diff) if (sv_covered and self.first_diff is not None) else None,
+            "same_version_requests": self.same_version_requests,
+            "same_version_positions": self.positions,
+            "same_version_bit_diffs": self.bit_diffs if sv_covered else None,
+            "same_version_max_abs": self.max_abs if sv_covered else None,
+            "same_version_first_diff": (
+                list(self.first_diff) if (sv_covered and self.first_diff is not None) else None
+            ),
             "stale_requests": self.stale_requests,
+            "stale_positions": self.stale_positions,
+            "stale_bit_diffs": self.stale_bit_diffs if st_covered else None,
+            "stale_max_abs": self.stale_max_abs if st_covered else None,
+            "stale_first_diff": (
+                list(self.stale_first_diff) if (st_covered and self.stale_first_diff is not None) else None
+            ),
+            "kl0_covered": sv_covered,
             "max_weight_version_lag": self.max_weight_version_lag,
             "mean_weight_version_lag": self.mean_weight_version_lag,
             "weight_version_lags": dict(self.weight_version_lags),
@@ -90,6 +142,28 @@ class DualEngineAuditReport:
             "in_transit_mutations": list(self.in_transit_mutations),
             "exact": self.exact,
         }
+
+
+def _compare_stale_logprobs(rollout: Trace, training: Trace) -> AuditResult:
+    """Measure off-policy FP32 logprob drift across different weight versions without relabeling."""
+    if rollout.request_id != training.request_id:
+        raise ValueError("mismatched request_id")
+    if rollout.tokens != training.tokens:
+        raise ValueError("mismatched tokens")
+    if len(rollout.logprobs) != len(training.logprobs):
+        raise ValueError("mismatched response length")
+    if rollout.weight_version == training.weight_version:
+        raise ValueError("expected distinct weight versions for stale comparison")
+    count = 0
+    first = None
+    max_abs = 0.0
+    for i, (left, right) in enumerate(zip(rollout.logprobs, training.logprobs, strict=True)):
+        if _FP32.pack(left) != _FP32.pack(right):
+            if first is None:
+                first = i
+            count += 1
+            max_abs = max(max_abs, abs(left - right))
+    return AuditResult(len(rollout.logprobs), count, max_abs, first)
 
 
 def _parse_nonneg_int_version(version: str) -> int | None:
@@ -223,10 +297,15 @@ class DualEngineAuditRecorder:
         bit_diffs = 0
         max_abs = 0.0
         first_diff: tuple[str, int] | None = None
+        stale_positions = 0
+        stale_bit_diffs = 0
+        stale_max_abs: float | None = None
+        stale_first_diff: tuple[str, int] | None = None
         missing_ids: list[str] = []
         version_mismatches: list[tuple[str, str, str]] = []
         in_transit_mutations: list[str] = []
         per_request: dict[str, AuditResult] = {}
+        stale_per_request: dict[str, AuditResult] = {}
         weight_version_lags: dict[str, int] = {}
 
         for idx in range(count):
@@ -271,26 +350,32 @@ class DualEngineAuditRecorder:
                 lag = train_ver_int - rollout_ver_int
 
             train_trace = Trace(req_id, train_ver, seq, t_lp)
+            weight_version_lags[req_id] = lag
             if lag == 0:
                 res = compare(rollout_trace, train_trace)
                 pairs.append((rollout_trace, train_trace))
+                per_request[req_id] = res
+                positions += res.positions
+                bit_diffs += res.bit_diffs
+                max_abs = max(max_abs, res.max_abs)
+                if first_diff is None and res.first_diff is not None:
+                    first_diff = (req_id, res.first_diff)
             else:
-                aligned_rollout = Trace(req_id, train_ver, rollout_trace.tokens, rollout_trace.logprobs)
-                res = compare(aligned_rollout, train_trace)
-            per_request[req_id] = res
-            weight_version_lags[req_id] = lag
-            positions += res.positions
-            bit_diffs += res.bit_diffs
-            max_abs = max(max_abs, res.max_abs)
-            if first_diff is None and res.first_diff is not None:
-                first_diff = (req_id, res.first_diff)
+                # Never relabel stale traces or mix off-policy drift into same-version KL0 metrics.
+                res = _compare_stale_logprobs(rollout_trace, train_trace)
+                stale_per_request[req_id] = res
+                stale_positions += res.positions
+                stale_bit_diffs += res.bit_diffs
+                stale_max_abs = res.max_abs if stale_max_abs is None else max(stale_max_abs, res.max_abs)
+                if stale_first_diff is None and res.first_diff is not None:
+                    stale_first_diff = (req_id, res.first_diff)
 
         report = DualEngineAuditReport(
             rollout_id=int(rollout_id),
             rank=int(rank),
             backend=self.backend,
             weight_version=train_ver,
-            compared_requests=len(per_request),
+            compared_requests=len(per_request) + len(stale_per_request),
             positions=positions,
             bit_diffs=bit_diffs,
             max_abs=max_abs,
@@ -300,6 +385,11 @@ class DualEngineAuditRecorder:
             in_transit_mutations=tuple(in_transit_mutations),
             per_request=per_request,
             weight_version_lags=weight_version_lags,
+            stale_positions=stale_positions,
+            stale_bit_diffs=stale_bit_diffs,
+            stale_max_abs=stale_max_abs,
+            stale_first_diff=stale_first_diff,
+            stale_per_request=stale_per_request,
         )
         self.reports.append(report)
         self.pairs.extend(pairs)

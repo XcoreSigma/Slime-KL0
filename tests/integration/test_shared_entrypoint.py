@@ -27,6 +27,7 @@ from slime_kl0.integrations.slime.entrypoint import (
     DEFAULT_ACTOR_REGISTRY_NAMESPACE,
     SHARED_POSTPROCESS_HOOK_PATH,
     SHARED_ROLLOUT_FUNCTION_PATH,
+    _resolve_eos_token_ids,
     bind_shared_actors,
     create_shared_training_models,
     generate_shared_rollout,
@@ -860,6 +861,20 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
             self.assertEqual(hub.calls, 1)
             self.assertEqual(len(results), 16)
             self.assertTrue(all(r["weight_version"] == "0" for r in results))
+
+    def test_resolve_eos_token_ids_handles_cli_csv_empty_and_rejects_invalid(self):
+        self.assertEqual(_resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids=None)), ())
+        self.assertEqual(_resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids="")), ())
+        self.assertEqual(
+            _resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids="154820, 154827,154829")),
+            (154820, 154827, 154829),
+        )
+        self.assertEqual(_resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids=[1, 2])), (1, 2))
+        self.assertEqual(_resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids=154820)), (154820,))
+        with self.assertRaises(ValueError):
+            _resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids="154820,abc"))
+        with self.assertRaises(ValueError):
+            _resolve_eos_token_ids(SimpleNamespace(kl0_eos_token_ids=[-1]))
 
     def test_broken_slime_import_is_not_swallowed(self):
         fake_megatron, _tracker = make_fake_megatron_kl0()

@@ -61,6 +61,12 @@ def add_kl0_arguments(parser):
         help="Per-rank decode slot capacity for Megatron continuous batching.",
     )
     group.add_argument(
+        "--kl0-eos-token-ids",
+        type=str,
+        default=None,
+        help="Comma-separated EOS token IDs for Megatron continuous batching (empty string disables EOS stopping).",
+    )
+    group.add_argument(
         "--kl0-allow-stale-versions",
         action="store_true",
         default=False,
