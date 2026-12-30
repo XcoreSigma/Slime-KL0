@@ -35,9 +35,8 @@ Why this is required:
     gradients (``dt_bias``, ``A_log``, ``f_a_proj``, ``f_b_proj``) under
     independent cold Triton caches.
   Pinning the ``causal_conv1d_{fwd,bwd,update}_kernel``, cumsum, and KDA/GLA
-  autotuners guarantees bit-identical forward outputs and backward gradients
-  across ranks, processes, sequence-length ``NB`` buckets, and cold vs warm
-  caches.
+  autotuners removes this source of variation. Verify forward scores and
+  cross-run gradients separately for each model and software environment.
 
 Pinning each target ``Autotuner`` to a single canonical ``Config`` object:
   1. Makes ``Autotuner.run`` take the ``len(self.configs) == 1`` fast path,

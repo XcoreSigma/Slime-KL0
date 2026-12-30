@@ -10,12 +10,14 @@ with Python 3.10 or later and have no third-party dependencies.
 
 | Rollout and training | Available today | Audit policy |
 | --- | --- | --- |
-| Shared Megatron | Standalone rollout and training scripts, plus an adapter for an initialized actor | Fail on any differing token |
-| SGLang + Megatron | Read existing slime samples or SGLang responses and compare with Megatron replay | Report differences or enable strict checks |
+| Shared Megatron | Standalone scripts and a synchronous Ray actor adapter | Fail on any differing token |
+| SGLang + Megatron | Capture original samples and audit Megatron replay across processes | Report differences |
 | vLLM + Megatron | Planned | No adapter yet |
 
-The standalone scripts use slime training components. Integration with the
-slime Ray training loop and automated dual-engine weight updates is in progress.
+The adapters have CPU integration tests with local Ray processes and synthetic
+model outputs. GPU training through Ray and live SGLang synchronization still
+need hardware validation.
+slime retains control of the training loop, rewards and dual-engine updates.
 
 ## Try a CPU audit
 
@@ -29,8 +31,10 @@ slime-kl0 audit --backend sglang examples/sglang.jsonl
 
 Both examples are synthetic. The shared example matches at all three positions.
 The SGLang example deliberately differs at one of two positions by 0.125.
-Add `--strict` to make that difference return exit code 1. Invalid or
-incomparable evidence returns 2 in either mode.
+Select `--policy strict` to exit with code 1 on any difference or
+`--policy report` to report differences and continue. Both policies reject
+incomplete or incomparable records with exit code 2. The table shows the
+defaults. The shorter `--strict` option also selects strict mode.
 
 ## Audit an existing slime rollout
 
@@ -48,7 +52,9 @@ print(result.bit_diffs, result.positions, result.max_abs)
 ```
 
 See [trace requirements and integration examples](docs/integration.md)
-for versioning, engine lifecycle and token alignment.
+for versioning, engine lifecycle and token alignment. The
+[slime compatibility guide](docs/compatibility.md) explains how to retain
+upstream checks and use `slime-kl0 layerwise` to locate a mismatch.
 
 ## Exercise the shared model
 

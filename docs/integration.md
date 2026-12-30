@@ -57,103 +57,111 @@ return.
 `ROLLOUT_BACKEND` selects `seq`, `batched_eager` or `piecewise_graph`.
 `native_train` is a training-only benchmark without sampled evidence.
 
-## Shared Megatron in slime's standard Ray loop
+## Passing evidence between processes
 
-For slime's standard Ray training loop (`slime/train.py`,
-`slime/ray/placement_group.py`, `slime/ray/rollout.py`,
-`slime/backends/megatron_utils/actor.py`), use the integration package under
-[slime_kl0.integrations.slime](../src/slime_kl0/integrations/slime/__init__.py):
+slime's [BatchBuilder](https://github.com/THUDM/slime/blob/d07f0eb18a951beb0c6883d52d00d19fae854685/slime/data/batch_builder.py#L463-L485)
+forwards sample indices and can reorder rows across data-parallel ranks.
+The standard split omits the original weight versions. Give the rollout
+manager and all trainers the same fresh, job-specific `args.kl0_trace_dir`.
+Use a private filesystem with hard-link support. These files contain prompt
+and response tokens. Restrict access and remove them according to the job's
+data retention policy.
 
-1. **Actor lifecycle (`create_shared_megatron_actor_cls` / `SharedMegatronActorMixin`)**:
-   Pass the generated subclass to `create_training_models(..., actor_cls=...)`.
-   On `init()`, each actor wraps its existing `self.model[0]` in a version-bound
-   `SharedMegatronSession` and installs KL0 patches once.
-   - `generate_shared_rollout(...)` always runs collective pre-flight across EP
-     ranks before entering GPU collectives, comparing `[ok, version, response_length,
-     step_shape, backend, mode]` (`step_shape` is the actual padded local batch
-     size for fixed rollout or `slot_capacity` for continuous rollout).
-   - Bound sessions reject arbitrary `weight_version` overrides. After
-     `train_actor()` completes an in-place optimizer update, the actor blocks
-     subsequent generation until `update_weights()` advances the bound version
-     across all ranks in lockstep (keeping the same `self.model[0]` instance).
-   - `sleep()` and `wake_up()` drop cached Gloo sync handles via
-     `reset_cpu_sync_group(destroy=False)` so `offload_train` process-group
-     reloads do not retain stale `WORLD` references.
-   - `close_kl0()` idempotently uninstalls KL0 patches.
-2. **Rollout hook (`make_shared_rollout_fn`)**:
-   Matches slime's `--rollout-function-path` (`generate_rollout(args, rollout_id,
-   data_source, evaluation=False)`). Uses `plan_fixed_ep_shards` (padding uneven
-   or zero-prompt EP ranks with an explicit dummy prompt and stripping dummy
-   outputs before returning traces) or `plan_continuous_ep_shards` (idle ranks
-   participate with empty queues in `rollout_continuous`). Backfills each slime
-   `Sample` via `apply_trace_to_sample` with `tokens`, `response_length`,
-   `rollout_log_probs`, `weight_versions`, `rollout_id`, `status`, and metadata.
-   On any rank failure or version skew, `RayActorCoordinator` fails fast and
-   taints the actors so collectives cannot silently desynchronize.
-3. **Pre-update audit hook (`make_shared_rollout_postprocess_hook`)**:
-   Composes with slime's `--rollout-data-postprocess-path` inside
-   `MegatronTrainRayActor.train_actor` after `compute_log_prob` and before
-   `train(...)` updates weights. Compares original `rollout_log_probs` against
-   pre-update trainer `log_probs` via `slime_kl0.audit.compare`, failing closed
-   if the expected policy version is absent or if strict mode detects any
-   `bit_diffs > 0`.
+The [evidence adapter](../src/slime_kl0/integrations/slime/evidence.py)
+publishes one record per rollout and sample index. Training workers join on
+those keys and verify full token sequences, response lengths and original
+FP32 scores before comparing replay. Duplicate publication fails. Use complete
+responses with all-one loss masks. Keep a manifest of all expected ranks and
+samples to check global coverage. Enable `--get-mismatch-metrics` so slime
+computes independent actor scores before the optimizer step. Every synchronous actor rank must enter the pre-update hook once with
+complete responses. A missing or corrupt record on one rank blocks training
+on its peers. Process loss still requires launcher timeouts and teardown.
+Keep `Sample.rollout_id` for slime's per-execution loss grouping. The training
+iteration is stored separately in `sample.metadata["kl0_rollout_id"]`.
 
-## SGLang and Megatron (dual-engine audit-only)
+## Shared Megatron with Ray
 
-Keep the existing slime deployment, including its SGLang workers and weight
-updates. The [slime Sample adapter](../src/slime_kl0/integrations/slime/samples.py)
-reads `tokens`, `response_length`, `rollout_log_probs` and `weight_versions`.
-It rejects masked responses and mixed versions. A sample without a reported
-version cannot pass this audit. For a completed, non-streaming SGLang response
-with log probabilities enabled, an alternative is
+Use the [driver adapter](../src/slime_kl0/integrations/slime/entrypoint.py)
+with slime's synchronous, actor-only training loop. Set
+`--rollout-num-gpus 0`, `--no-offload-train`, `--no-offload-rollout` and
+`--get-mismatch-metrics`. Use object-store transport and TP, PP and CP of one.
+Leave evaluation, release-train and asynchronous rollout disabled.
+
+Configure the driver **before** slime copies the arguments into
+`create_rollout_manager`. Provide a unique registry name per job, a shared
+trace directory, a tokenizer for text prompts and a synchronous reward
+function that accepts `(args, sample)`. The following is a driver excerpt.
+The application supplies the variables on the right.
 
 ```python
-from slime_kl0.backends.sglang import from_response
+from slime_kl0.integrations.slime.entrypoint import (
+    SHARED_ROLLOUT_FUNCTION_PATH, create_shared_training_models,
+    unbind_shared_actors, validate_shared_ray_args,
+)
 
-rollout = from_response(response, request_id=request_id, prompt_tokens=prompt_token_ids)
+args.kl0_actor_registry_name = job_name
+args.kl0_trace_dir = trace_directory
+args.kl0_tokenizer = tokenizer
+args.kl0_reward_fn = reward_fn
+args.rollout_function_path = SHARED_ROLLOUT_FUNCTION_PATH
+validate_shared_ray_args(args, require_rollout_function_path=True)
 ```
 
-For live audit-only monitoring inside slime's standard dual-engine loop without
-altering rollout or training behavior, attach
-[DualEngineAuditRecorder](../src/slime_kl0/integrations/slime/dual_engine.py)
-to slime's existing hooks:
+In the driver, use `create_shared_training_models(args, pgs, rollout_manager)`
+at the existing `create_training_models` call. The wrapper creates the actor
+subclass, binds the actor group and installs the pre-update audit. Leave
+`rollout_data_postprocess_path` unset for this built-in audit. Keep slime's
+`update_weights()` calls. After training, this call advances the shared
+version across the ranks and allows another rollout on the same model.
+Call `close_kl0()` on each actor before shutdown and
+`unbind_shared_actors(job_name)` from the driver during cleanup.
 
-- `--rollout-sample-hook-path`: `make_rollout_sample_hook(recorder)` snapshots
-  original `Sample` rollout fields before reward computation or replay.
-- `--rollout-data-postprocess-path`: `make_rollout_data_postprocess_hook(recorder,
-  strict=False)` compares pre-update trainer `log_probs` against the captured
-  rollout snapshot using an explicit `training_weight_version` (never inheriting
-  the rollout's own version label), records bit differences, version mismatches,
-  and in-transit mutations of `rollout_log_probs`, and can export JSONL pairs
-  for `slime-kl0 audit --backend sglang`.
+Fixed generation pads uneven ranks and removes dummy results. With
+`args.kl0_continuous_batching = True`, set `args.kl0_slot_capacity` and
+`args.kl0_eos_token_ids`. Idle ranks still participate in synchronization.
+Discard the affected actor group after a collective failure.
 
-The adapter reads `meta_info.output_token_logprobs` and
-`meta_info.weight_version`. See the upstream [sample fields](https://github.com/THUDM/slime/blob/main/slime/utils/types.py)
-and [SGLang rollout](https://github.com/THUDM/slime/blob/main/slime/rollout/sglang_rollout.py).
-Check your installed version before using these adapters.
+## SGLang and Megatron
 
-## Current verification boundary (CPU only; real GPU untested)
+Keep slime's existing serving, weight updates and rewards. Use these
+module-level hooks for separate rollout and training processes.
 
-The slime/Ray integration adapters in `src/slime_kl0/integrations/slime/` and
-`src/slime_kl0/backends/shared.py` have been verified **only on CPU** using
-local unit and integration test doubles in `tests/integration/`. They have
-**not** yet been verified on a real GPU cluster. Specifically, the following
-remain untested on real hardware and must pass live GPU runs before claiming
-end-to-end production readiness:
+```text
+--get-mismatch-metrics
+--rollout-sample-hook-path slime_kl0.integrations.slime.dual_engine.capture_sample
+--rollout-data-postprocess-path slime_kl0.integrations.slime.dual_engine.audit_batch
+```
 
-1. Live Ray cluster placement (`create_rollout_manager` / `create_training_models`)
-   with multi-rank `MegatronTrainRayActor` actors and real NCCL/Gloo EP4/EP8
-   collectives.
-2. Shared-instance Megatron rollout + `train_actor` + `update_weights` across
-   two real optimizer steps with real GLM-5.3-Flash / GLM-5.2 weights, verifying
-   `PiecewiseGraphDecoder` reuse after `MegatronTrainRayActor` updates and
-   bit-exact pre-update trainer logprob parity.
-3. Real `offload_train` (`torch_memory_saver` `sleep()`/`wake_up()` and
-   `reloadable_process_group` `WORLD` destroy/reload) interaction with installed
-   KL0 patches and cached Gloo CPU sync groups.
-4. Live dual-engine SGLang + Megatron slime runs verifying `--rollout-sample-hook-path`
-   and `--rollout-data-postprocess-path` under real SGLang weight sync and
-   `BatchBuilder` transport (`object-store` / `straw`).
+Set `args.kl0_trace_dir` before launching workers. In each trainer, set
+`args.rank` to the global rank and `args.kl0_training_weight_version` to
+the trainer's actual current policy version before each replay. Derive it
+independently from the trainer's update state. Refresh it after every update.
+These are application attributes, not additional slime CLI flags. Require
+the rollout engine to report the synchronized version in its response.
+
+The [hooks](../src/slime_kl0/integrations/slime/dual_engine.py) publish
+`rollout-<id>/rank-<rank>.jsonl` once per rank per rollout. Missing evidence,
+masked responses, version skew and altered rollout data raise errors.
+The default policy writes numerical differences for inspection. Set
+`args.kl0_audit_policy = "strict"` to raise after writing differences.
+The driver must propagate worker failures to the entire group.
+
+```bash
+slime-kl0 audit --backend sglang --policy strict /path/to/rollout-0/rank-0.jsonl
+```
+
+For in-process experiments, the recorder and hook factories can share one
+`DualEngineAuditRecorder`. For completed non-streaming HTTP responses,
+`slime_kl0.backends.sglang.from_response` reads
+`meta_info.output_token_logprobs` and `meta_info.weight_version`.
+
+## Verification
+
+The optional local Ray test passes synthetic samples between real processes
+and checks reordered replay on two actors. A two-process Gloo test checks
+failure propagation. The model and optimizer tests use doubles. Hardware validation of the standalone
+engine is separate from multi-rank Ray training, live SGLang synchronization
+and the [upstream GLM-5.2 tests](compatibility.md).
 
 ## Adding another provider
 
