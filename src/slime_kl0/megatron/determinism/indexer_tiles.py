@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Make FP32 indexer.weights_proj sequence-length invariant via fixed 128-row tiles.
 
 ``PooledIndexer.forward`` computes ``F.linear(x.float(), self.weights_proj.weight.float())``

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """CPU tests for MoE deterministic Pack/Unpack row mapping and gradient round-trip."""
 import unittest
 

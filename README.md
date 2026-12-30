@@ -77,4 +77,4 @@ and replay before and after an optimizer update. Inspect the generated
 PYTHONPATH=src python3 -B -m unittest discover -s tests -v
 ```
 
-[Apache-2.0](LICENSE) · [Source attribution](NOTICE)
+[Apache-2.0](LICENSE)

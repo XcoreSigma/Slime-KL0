@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """P1: Sparse response-tile output_layer for bit-exact KL0 training acceleration.
 
 During training (CP=1), only 128-row tiles overlapping response logit positions

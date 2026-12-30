@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Keep the FP32 mHC projection's row geometry invariant in prefill and decode."""
 import inspect
 import torch

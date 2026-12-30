@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Pin FLA Triton autotune configs to reduction-invariant choices for strict KL0.
 
 Why this is required:

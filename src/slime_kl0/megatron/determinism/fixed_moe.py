@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Deterministic MoE row bucketing for Megatron TEGroupedMLP.
 
 Controls training and rollout expert padding independently:

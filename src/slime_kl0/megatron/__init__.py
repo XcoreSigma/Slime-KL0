@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """slime_kl0.megatron: Single-framework Megatron strict KL0, deterministic backward, and dual-cache rollout."""
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Distributed Megatron/slime runtime initialization, HF loading, and process-group helpers."""
 from __future__ import annotations
 

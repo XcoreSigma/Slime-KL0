@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Single live sequence, absolute positions. Only pool newly completed DSA groups."""
 from __future__ import annotations
 

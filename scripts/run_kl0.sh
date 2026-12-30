@@ -1,5 +1,5 @@
 #!/bin/bash
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 # Single-framework Megatron strict KL0 rollout + training entrypoint (GLM-5.3-Flash).
 # Requires an environment with Megatron-LM, slime, FLA, and TileLang installed.
 set -euo pipefail

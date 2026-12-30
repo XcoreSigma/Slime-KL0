@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Rollout-local KDA cache: commit FP32 state only at 64-token training chunk boundaries."""
 from __future__ import annotations
 

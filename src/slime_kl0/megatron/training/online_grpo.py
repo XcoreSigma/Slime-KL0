@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Two independent GRPO candidate groups with deterministic response-derived proxy rewards."""
 from __future__ import annotations
 

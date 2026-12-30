@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Synchronous Megatron torch_dist checkpoints with full RNG and optimizer verification."""
 from __future__ import annotations
 

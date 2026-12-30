@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Pure-Python tests for KL0Config parsing, validation, and package syntax integrity."""
 import ast
 from dataclasses import fields

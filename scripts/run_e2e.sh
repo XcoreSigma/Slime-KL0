@@ -1,5 +1,5 @@
 #!/bin/bash
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 # Public reproducible end-to-end rollout + training benchmark & strict-KL0 verifier.
 # Supports ROLLOUT_BACKEND=piecewise_graph | batched_eager | seq | native_train.
 set -euo pipefail

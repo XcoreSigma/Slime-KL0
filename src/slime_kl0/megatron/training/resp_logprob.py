@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """P0: Response-only logprob wrapper + TP=1 all_reduce skip.
 
 Computes log-probs (and optional entropy) only on the active response rows of

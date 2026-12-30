@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Centralized monkeypatch lifecycle tracking and LIFO restoration for slime_kl0.megatron."""
 from __future__ import annotations
 

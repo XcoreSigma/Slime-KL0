@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Fixed 128-row tiles at module boundaries for sequence-length invariance."""
 try:
     import torch

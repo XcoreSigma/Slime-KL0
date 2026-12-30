@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Shared Megatron training batch construction and single-step execution helpers."""
 from __future__ import annotations
 

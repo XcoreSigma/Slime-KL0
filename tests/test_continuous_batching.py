@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """CPU unit tests for slot-based continuous batching, EP4 lockstep sync, and variable-length training."""
 from __future__ import annotations
 

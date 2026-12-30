@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Deterministic, batch/length-invariant Triton pooled-indexer score kernel for GLM-5.3-Flash DSA.
 
 Every (query, group_block) tile computes the exact same FP32 IEEE ``tl.dot([H, D], [D, BLOCK_G])``

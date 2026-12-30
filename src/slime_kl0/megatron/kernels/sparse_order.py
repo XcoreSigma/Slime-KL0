@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Use the same score kernel geometry and stable tie order for every causal query."""
 import torch
 from torch.nn import functional as F

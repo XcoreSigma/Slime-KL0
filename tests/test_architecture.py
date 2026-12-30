@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Architecture regression tests: layer DAG and shared execution paths."""
 from __future__ import annotations
 

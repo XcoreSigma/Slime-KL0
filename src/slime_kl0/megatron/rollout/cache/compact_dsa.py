@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Decode with only one live input and aligned dummy rows, using absolute DSA indices."""
 from __future__ import annotations
 

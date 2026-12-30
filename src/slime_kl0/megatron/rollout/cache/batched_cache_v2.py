@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Batched Dual Cache V2 (KDA + DSA) for Shared Megatron KL0.
 
 Key optimizations over ``batched_cache.py`` (v1), preserving strict 100% KL0 bit-exactness:

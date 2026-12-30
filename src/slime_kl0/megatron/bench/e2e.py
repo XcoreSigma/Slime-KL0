@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Public end-to-end Slime-KL0 rollout + training benchmark and strict-KL0 verifier.
 
 Supports four execution backends via ``ROLLOUT_BACKEND`` (or ``KL0Config.rollout_backend``):

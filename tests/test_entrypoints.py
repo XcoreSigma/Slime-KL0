@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Pure-Python regression tests for entrypoint env parsing, profiling checks, and install lifecycle."""
 from __future__ import annotations
 

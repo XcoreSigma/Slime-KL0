@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Fast eval-path wrapper for fixed_moe (TEGroupedMLP) eliminating H2D/D2H roundtrips and autograd overhead.
 
 Preserves bit-exact ``TRAIN_PAD=floor`` behavior during training and ``MOE_PAD=active``

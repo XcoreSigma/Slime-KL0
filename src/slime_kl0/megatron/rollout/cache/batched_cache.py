@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Batched dual cache (KDA + DSA) for concurrent multi-sequence decode on Shared Megatron KL0.
 
 Packs up to ``tile`` (128) concurrent sequences into a single 128-row decode tile so

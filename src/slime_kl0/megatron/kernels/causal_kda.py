@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Process-local workaround for FLA token-parallel KDA with head_dim=128.
 
 Eliminates FLA safe_gate prefix-length dependence by switching to the causal

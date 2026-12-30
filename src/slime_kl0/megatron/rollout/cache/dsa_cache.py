@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Single-sequence DSA KV cache for the TP1/CP1 GLM-5.3-Flash sampler.
 
 Only the newly generated token goes through SparseMLA during decode. Padded rows

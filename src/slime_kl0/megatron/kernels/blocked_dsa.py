@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Deterministic GLM5-next Sparse MLA backward for BF16, 64 heads and one KV group."""
 
 import torch

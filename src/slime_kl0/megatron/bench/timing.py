@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """One update per step, with request-local CUDA events and optional warmup CPU/CUPTI traces."""
 from __future__ import annotations
 

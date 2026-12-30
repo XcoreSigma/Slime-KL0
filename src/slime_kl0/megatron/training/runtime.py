@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Distributed runtime initialization with default deterministic DSA backward resolution."""
 from __future__ import annotations
 

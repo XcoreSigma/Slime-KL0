@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Transactional KL0 patch installer and deterministic DSA backward installer."""
 from __future__ import annotations
 

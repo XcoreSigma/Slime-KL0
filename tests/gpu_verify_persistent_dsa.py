@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Standalone GPU verification for Persistent CTA Sparse MLA backward.
 
 Run inside a GPU container with PyTorch, Triton, TileLang, and slime_plugins:

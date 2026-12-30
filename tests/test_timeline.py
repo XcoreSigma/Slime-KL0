@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Unit tests for timeline interval partitioning, tile span boundaries, and rank summaries."""
 import contextlib
 import io

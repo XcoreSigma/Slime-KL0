@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Unit tests for P0 (resp_logprob), P1 (sparse_output), and Triton det_logprob."""
 import sys
 import unittest

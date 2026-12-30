@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Strict KL0 logprob/logit comparison, distributed reduction, and training audit observer."""
 from __future__ import annotations
 

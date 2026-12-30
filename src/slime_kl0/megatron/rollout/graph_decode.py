@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Piecewise CUDA-Graphed Decode Engine for Shared Megatron KL0 (GLM-5.3-Flash).
 
 Captures all static-shape segments of the 128-row decode forward into CUDA graphs:

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Unified rollout execution backends shared by the KL0 trainer and E2E benchmark."""
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Fixed grid-stride Sparse MLA backward. Workspace is per CTA, not per token."""
 
 import torch

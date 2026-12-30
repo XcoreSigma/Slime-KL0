@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Bit-exact Triton-accelerated mHC (mhc_pre / mhc_post) for GLM-5.3-Flash KL0.
 
 Fuses the 20-iteration Sinkhorn loop in ``mhc_pre`` (~80 small eager PyTorch kernels per call)

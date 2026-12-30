@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Unit and GPU regression tests for FLA Triton autotune pinning (strict KL0 across NB buckets)."""
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Slot-based continuous batching engine for strict-KL0 Megatron rollout.
 
 Design overview:

@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """GLM-5 / GLM-5.3-Flash upstream model and operator adapters."""
 from __future__ import annotations
 

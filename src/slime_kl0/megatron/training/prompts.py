@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Prompt loading helpers for natural DAPO windows and fixed-length E2E pools."""
 from __future__ import annotations
 

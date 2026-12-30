@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Preserve the untiled training projection shapes for requests with a known response budget.
 
 Alternative to two-sided mhc_tiles + router_tiles: pads only during decode to match the

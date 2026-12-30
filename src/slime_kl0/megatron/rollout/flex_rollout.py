@@ -1,4 +1,4 @@
-# Adapted for the Slime-KL0 package and runtime. See NOTICE.
+# Modified for Slime-KL0.
 """Staggered response budgets on EP4 with optional rank-swap verification."""
 from __future__ import annotations
 
