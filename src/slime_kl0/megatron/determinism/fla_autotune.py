@@ -18,20 +18,26 @@ Why this is required:
   (``NB>=3``) selects a ``<= 16`` threads/row config, breaking strict KL0 in both
   ``piecewise_graph`` and ``batched_eager`` (across ``rep=0`` and ``rep=1``).
 
-  Additionally, three KDA forward kernels (``kda_gate_chunk_cumsum_vector_kernel``,
-  ``chunk_kda_fwd_kernel_intra_token_parallel``, and
-  ``chunk_kda_fwd_kernel_inter_solve_fused``) and ``kda_gate_bwd_kernel`` have
-  config-dependent FP outputs, and ``fla.modules.conv.triton.kernels.causal_conv1d_bwd_kernel``
-  computes ``b_dw = tl.sum(b_dy * b_x, 0)`` across ``BT=64`` rows with 16 autotuned
-  ``(BD, num_warps)`` configs (``BD in [16, 32, 64, 128]``,
-  ``num_warps in [4, 8, 16, 32]``) that form 10 distinct FP32 reduction-tree
-  equivalence classes on H200. Under cold Triton caches, independent processes or
-  ranks can autotune different ``(BD, num_warps)`` configs and produce different
-  BF16-rounded ``conv1d.weight`` gradients (while ``dx`` remains invariant),
-  leading to cross-process optimizer state divergence. Pinning all three
-  ``causal_conv1d_{fwd,bwd,update}_kernel`` autotuners alongside the KDA kernels
-  guarantees bit-identical forward outputs and backward gradients across ranks,
-  processes, sequence-length ``NB`` buckets, and cold vs warm caches.
+  Additionally, KDA forward/backward kernels, GLA output projection, and
+  ``fla.ops.utils.cumsum.chunk_local_cumsum_vector_kernel`` have config-dependent
+  FP32 reduction orders or cold-cache autotune races across independent runs.
+  In particular:
+  - ``fla.modules.conv.triton.kernels.causal_conv1d_bwd_kernel`` computes
+    ``b_dw = tl.sum(b_dy * b_x, 0)`` across ``BT=64`` rows with 16 autotuned
+    ``(BD, num_warps)`` configs (``BD in [16, 32, 64, 128]``,
+    ``num_warps in [4, 8, 16, 32]``) that form 10 distinct FP32 reduction-tree
+    equivalence classes on H200, causing cross-process ``conv1d.weight``
+    gradient divergence under cold Triton caches.
+  - ``fla.ops.utils.cumsum.chunk_local_cumsum_vector_kernel`` (invoked by
+    ``chunk_kda_bwd`` as ``chunk_local_cumsum(dg, reverse=True)`` before
+    ``kda_gate_bwd``) autotunes ``BS in [32, 64]`` which form 2 distinct FP32
+    equivalence classes on H200, causing cross-run divergence in KDA gate
+    gradients (``dt_bias``, ``A_log``, ``f_a_proj``, ``f_b_proj``) under
+    independent cold Triton caches.
+  Pinning the ``causal_conv1d_{fwd,bwd,update}_kernel``, cumsum, and KDA/GLA
+  autotuners guarantees bit-identical forward outputs and backward gradients
+  across ranks, processes, sequence-length ``NB`` buckets, and cold vs warm
+  caches.
 
 Pinning each target ``Autotuner`` to a single canonical ``Config`` object:
   1. Makes ``Autotuner.run`` take the ``len(self.configs) == 1`` fast path,
@@ -92,6 +98,12 @@ PIN_SPECS: tuple[_PinSpec, ...] = (
     ),
     _PinSpec(
         "fla.ops.kda.gate",
+        "kda_gate_fwd_kernel",
+        (("BT", 64),),
+        preferred_num_warps=8,
+    ),
+    _PinSpec(
+        "fla.ops.kda.gate",
         "kda_gate_chunk_cumsum_vector_kernel",
         (("BS", 32),),
         preferred_num_warps=2,
@@ -99,6 +111,61 @@ PIN_SPECS: tuple[_PinSpec, ...] = (
     _PinSpec(
         "fla.ops.kda.gate",
         "kda_gate_bwd_kernel",
+        (),
+        preferred_num_warps=4,
+    ),
+    # chunk_kda_bwd calls chunk_local_cumsum(dg, reverse=True); BS=32 vs BS=64 form 2 FP32 classes on H200.
+    _PinSpec(
+        "fla.ops.utils.cumsum",
+        "chunk_local_cumsum_vector_kernel",
+        (("BS", 32),),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.kda.wy_fast",
+        "recompute_w_u_fwd_kda_kernel",
+        (),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.kda.wy_fast",
+        "prepare_wy_repr_bwd_kda_kernel",
+        (),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.common.chunk_delta_h",
+        "chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
+        (("BV", 64),),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.common.chunk_delta_h",
+        "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64",
+        (("BV", 64),),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.gla.chunk",
+        "chunk_gla_fwd_kernel_o",
+        (("BK", 64), ("BV", 64)),
+        preferred_num_warps=8,
+    ),
+    _PinSpec(
+        "fla.ops.kda.chunk_bwd",
+        "chunk_kda_bwd_kernel_dAv",
+        (),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.kda.chunk_bwd",
+        "chunk_kda_bwd_kernel_wy_dqkg_fused",
+        (("BK", 64), ("BV", 64)),
+        preferred_num_warps=4,
+    ),
+    _PinSpec(
+        "fla.ops.kda.chunk_intra",
+        "chunk_kda_bwd_kernel_intra",
         (),
         preferred_num_warps=4,
     ),

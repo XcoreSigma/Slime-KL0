@@ -120,12 +120,25 @@ class TestFlaAutotuneCPU(unittest.TestCase):
         self.assertEqual(at_ok.configs, [c1, c2])
         self.assertEqual(at_ok.cache, {"k": c2})
 
-    def test_pin_specs_include_causal_conv1d_and_kda_gate_bwd_kernels(self):
+    def test_pin_specs_include_causal_conv1d_and_kda_bwd_cumsum_kernels(self):
         names = {(s.module_name, s.attr_name) for s in PIN_SPECS}
-        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_fwd_kernel"), names)
-        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_bwd_kernel"), names)
-        self.assertIn(("fla.modules.conv.triton.kernels", "causal_conv1d_update_kernel"), names)
-        self.assertIn(("fla.ops.kda.gate", "kda_gate_bwd_kernel"), names)
+        expected = {
+            ("fla.modules.conv.triton.kernels", "causal_conv1d_fwd_kernel"),
+            ("fla.modules.conv.triton.kernels", "causal_conv1d_bwd_kernel"),
+            ("fla.modules.conv.triton.kernels", "causal_conv1d_update_kernel"),
+            ("fla.ops.kda.gate", "kda_gate_fwd_kernel"),
+            ("fla.ops.kda.gate", "kda_gate_bwd_kernel"),
+            ("fla.ops.utils.cumsum", "chunk_local_cumsum_vector_kernel"),
+            ("fla.ops.kda.wy_fast", "recompute_w_u_fwd_kda_kernel"),
+            ("fla.ops.kda.wy_fast", "prepare_wy_repr_bwd_kda_kernel"),
+            ("fla.ops.common.chunk_delta_h", "chunk_gated_delta_rule_fwd_kernel_h_blockdim64"),
+            ("fla.ops.common.chunk_delta_h", "chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64"),
+            ("fla.ops.gla.chunk", "chunk_gla_fwd_kernel_o"),
+            ("fla.ops.kda.chunk_bwd", "chunk_kda_bwd_kernel_dAv"),
+            ("fla.ops.kda.chunk_bwd", "chunk_kda_bwd_kernel_wy_dqkg_fused"),
+            ("fla.ops.kda.chunk_intra", "chunk_kda_bwd_kernel_intra"),
+        }
+        self.assertTrue(expected.issubset(names), f"Missing specs: {expected - names}")
 
         # Verify conv1d specs select the canonical (BD=64, num_warps=4) config and restore cleanly.
         c_alt = _FakeConfig({"BD": 16}, num_warps=32)
@@ -145,10 +158,17 @@ class TestFlaAutotuneCPU(unittest.TestCase):
         gate_mod = types.ModuleType("fla.ops.kda.gate")
         gate_mod.kda_gate_bwd_kernel = _FakeHeuristics(at_gate_bwd)
 
+        # Verify chunk_local_cumsum_vector_kernel selects (BS=32, num_warps=4) over BS=64.
+        cs_alt = _FakeConfig({"BS": 64}, num_warps=4)
+        cs_pref = _FakeConfig({"BS": 32}, num_warps=4)
+        at_cumsum = _FakeAutotuner([cs_alt, cs_pref], cache={("cs",): cs_alt})
+        cumsum_mod = types.ModuleType("fla.ops.utils.cumsum")
+        cumsum_mod.chunk_local_cumsum_vector_kernel = _FakeHeuristics(at_cumsum)
+
         target_specs = tuple(
             s
             for s in PIN_SPECS
-            if s.module_name == "fla.modules.conv.triton.kernels"
+            if s.module_name in {"fla.modules.conv.triton.kernels", "fla.ops.utils.cumsum"}
             or (s.module_name == "fla.ops.kda.gate" and s.attr_name == "kda_gate_bwd_kernel")
         )
         with patch.dict(
@@ -156,24 +176,29 @@ class TestFlaAutotuneCPU(unittest.TestCase):
             {
                 "fla.modules.conv.triton.kernels": conv_mod,
                 "fla.ops.kda.gate": gate_mod,
+                "fla.ops.utils.cumsum": cumsum_mod,
             },
             clear=False,
         ):
             pinned, restore = install_fla_autotune(target_specs)
-            self.assertEqual(len(pinned), 4)
+            self.assertEqual(len(pinned), 5)
             self.assertEqual(at_fwd.configs, [c_pref])
             self.assertEqual(at_bwd.configs, [c_pref])
             self.assertEqual(at_upd.configs, [c_pref])
             self.assertEqual(at_gate_bwd.configs, [g_pref])
+            self.assertEqual(at_cumsum.configs, [cs_pref])
             self.assertEqual(at_bwd.cache, {})
             self.assertEqual(at_gate_bwd.cache, {})
+            self.assertEqual(at_cumsum.cache, {})
             restore()
             self.assertEqual(at_fwd.configs, [c_alt, c_pref])
             self.assertEqual(at_bwd.configs, [c_alt, c_pref])
             self.assertEqual(at_upd.configs, [c_alt, c_pref])
             self.assertEqual(at_gate_bwd.configs, [g_alt, g_pref])
+            self.assertEqual(at_cumsum.configs, [cs_alt, cs_pref])
             self.assertEqual(at_bwd.cache, {("k",): c_alt})
             self.assertEqual(at_gate_bwd.cache, {("g",): g_alt})
+            self.assertEqual(at_cumsum.cache, {("cs",): cs_alt})
 
     def test_install_kl0_records_and_uninstalls_fla_autotune(self):
         fake_torch = types.ModuleType("torch")
@@ -338,6 +363,38 @@ class TestFlaAutotuneGPU(unittest.TestCase):
             restore()
 
         self.assertEqual((len(at_fwd.configs), len(at_bwd.configs), len(at_upd.configs)), orig_lens)
+
+    def test_pinned_chunk_local_cumsum_reverse_is_deterministic_across_repeats(self):
+        try:
+            import torch
+            import triton  # noqa: F401
+            from fla.ops.utils.cumsum import chunk_local_cumsum, chunk_local_cumsum_vector_kernel
+        except ImportError:
+            self.skipTest("Requires GPU container deps (torch, triton, fla)")
+        if not torch.cuda.is_available():
+            self.skipTest("Requires CUDA GPU")
+
+        at_cs = unwrap_autotuner(chunk_local_cumsum_vector_kernel)
+        orig_len = len(at_cs.configs)
+        self.assertGreater(orig_len, 1)
+
+        pinned, restore = install_fla_autotune(PIN_SPECS)
+        try:
+            self.assertEqual(len(at_cs.configs), 1)
+            self.assertIn("fla.ops.utils.cumsum.chunk_local_cumsum_vector_kernel", pinned)
+            self.assertEqual(at_cs.configs[0].kwargs.get("BS"), 32)
+
+            torch.manual_seed(11)
+            cu = torch.tensor([0, 31, 145, 300], dtype=torch.int32, device="cuda")
+            dg = torch.randn(1, 300, 16, 128, dtype=torch.float32, device="cuda")
+            ref = chunk_local_cumsum(dg, chunk_size=64, reverse=True, cu_seqlens=cu)
+            for _ in range(5):
+                out = chunk_local_cumsum(dg, chunk_size=64, reverse=True, cu_seqlens=cu)
+                self.assertTrue(torch.equal(out.view(torch.int32), ref.view(torch.int32)))
+        finally:
+            restore()
+
+        self.assertEqual(len(at_cs.configs), orig_len)
 
 
 if __name__ == "__main__":
