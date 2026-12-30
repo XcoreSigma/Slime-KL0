@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
+from ...audit.distributed import synchronized_audit
 from ...backends.sglang import from_response as sglang_from_response
 from .samples import _batch_ids, _identifier, _response, _to_python_list, _version, from_sample
 
@@ -310,6 +311,8 @@ def make_rollout_data_postprocess_hook(
 
 
 __all__ = [
+    "audit_batch",
+    "capture_sample",
     "DualEngineAuditError",
     "DualEngineAuditRecorder",
     "DualEngineAuditReport",
@@ -327,6 +330,7 @@ def capture_sample(args, sample, *, rollout_id=None, evaluation=False):
     return sample
 
 
+@synchronized_audit
 def audit_batch(args, rollout_id, rollout_data):
     """Importable trainer hook. A job must provide its own current policy version."""
     from tempfile import TemporaryDirectory
