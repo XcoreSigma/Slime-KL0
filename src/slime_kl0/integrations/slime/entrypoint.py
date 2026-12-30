@@ -90,6 +90,11 @@ def validate_shared_ray_args(
     if getattr(args, "rollout_temperature", 1) != 1:
         raise ValueError("shared Megatron KL0 requires rollout_temperature=1")
 
+    if getattr(args, "rollout_top_p", 1.0) != 1.0 or getattr(args, "rollout_top_k", -1) not in (-1, 0):
+        raise ValueError("shared Megatron KL0 requires unfiltered sampling")
+    if getattr(args, "update_weight_transport", None) == "disk":
+        raise ValueError("shared actors update in place and cannot reload rollout weights from disk")
+
     if require_rollout_function_path:
         fn_path = getattr(args, "rollout_function_path", None)
         if fn_path != SHARED_ROLLOUT_FUNCTION_PATH:

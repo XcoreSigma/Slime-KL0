@@ -75,7 +75,7 @@ def _default_collective_min_max(values: Sequence[int]) -> tuple[list[int], list[
         vals = [int(v) for v in values]
         return list(vals), list(vals)
 
-    lo = torch.tensor(list(values), dtype=torch.int64, device="cuda" if torch.cuda.is_available() else "cpu")
+    lo = torch.tensor(list(values), dtype=torch.int64, device="cuda" if dist_mod.get_backend() == "nccl" else "cpu")
     hi = lo.clone()
     dist_mod.all_reduce(lo, op=dist_mod.ReduceOp.MIN)
     dist_mod.all_reduce(hi, op=dist_mod.ReduceOp.MAX)

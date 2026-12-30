@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
+from ...audit.distributed import synchronized_audit
 from ...backends.shared import CollectiveSyncError, SharedMegatronSession, coordinate_preflight
 from .evidence import load_batch, save_sample
 from .samples import (
@@ -383,6 +384,7 @@ class SharedMegatronActorMixin:
                     trace_dir=getattr(args, "kl0_trace_dir", None),
                 )
 
+                @synchronized_audit
                 def _chained_postprocess(hook_args: Any, rollout_id: int, rollout_data: Any) -> None:
                     if user_postprocess is not None:
                         user_postprocess(hook_args, rollout_id, rollout_data)
@@ -482,7 +484,12 @@ class SharedMegatronActorMixin:
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
         if session is not None and not session.is_active:
             raise RuntimeError(f"cannot train actor while shared KL0 session is inactive (tainted={session.tainted})")
-        super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        try:
+            super().train_actor(rollout_id, rollout_data, external_data=external_data)
+        except Exception as exc:
+            if session is not None:
+                session.mark_tainted(f"training failure: {exc}")
+            raise
         if session is not None:
             self._kl0_pending_version_bump = True
             self._kl0_last_trained_rollout_id = int(rollout_id)
@@ -715,6 +722,12 @@ def make_shared_rollout_fn(
         ]
         ordered_pairs = plan.reassemble(per_rank_pairs)
 
+        for index, (trace, _) in enumerate(ordered_pairs):
+            if trace.request_id != request_ids[index] or trace.weight_version != weight_version:
+                raise CollectiveSyncError("actor returned a different request ID or weight version")
+            prompt = prompts[index]
+            if trace.tokens[:-len(trace.logprobs)] != prompt:
+                raise CollectiveSyncError("actor returned a different prompt")
         for sample, (trace, stop_reason) in zip(samples, ordered_pairs, strict=True):
             apply_trace_to_sample(
                 sample,
