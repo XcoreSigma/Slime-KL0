@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from struct import Struct, error as StructError
+from dataclasses import dataclass
+from struct import Struct
+from struct import error as StructError
 
 _FP32 = Struct("!f")
 
@@ -36,7 +37,7 @@ class Trace:
             if not isinstance(value, str) or not value.strip():
                 raise ValueError(f"{name} must be a non-empty string")
         if not isinstance(self.tokens, (list, tuple)) or not isinstance(self.logprobs, (list, tuple)):
-            raise ValueError("tokens and logprobs must be arrays")
+            raise TypeError("tokens and logprobs must be arrays")
         if not 0 < len(self.logprobs) < len(self.tokens):
             raise ValueError("expected a non-empty prompt and response")
         if any(type(t) is not int or t < 0 for t in self.tokens):

@@ -4,88 +4,23 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from slime_kl0.audit.distributed import merge_kl0_rep_stats, reduce_kl0_stats
+from slime_kl0.audit.tensors import bits_diff, compare_logits, compare_tensor_logprobs
 
-def bits_diff(x, y) -> int:
-    """Count exact byte-level mismatches between two identically shaped tensors."""
-    import torch
-
-    assert x.shape == y.shape and x.dtype == y.dtype
-    return int((x.contiguous().view(torch.uint8) != y.contiguous().view(torch.uint8)).sum())
+__all__ = [
+    "TrainingAuditObserver", "bits_diff", "compare_logits", "compare_logprobs",
+    "merge_kl0_rep_stats", "reduce_kl0_stats",
+]
 
 
 def compare_logprobs(sampler_lp, trainer_lp) -> dict[str, Any]:
-    """Compare FP32 sampler vs trainer logprobs bit-for-bit."""
-    import torch
-
-    s_flat = sampler_lp.reshape(-1)
-    t_flat = trainer_lp.reshape(-1)
-    assert s_flat.shape == t_flat.shape, (s_flat.shape, t_flat.shape)
-    assert torch.isfinite(s_flat).all() and torch.isfinite(t_flat).all()
-    delta = t_flat - s_flat
-    diffs = int((s_flat.view(torch.int32) != t_flat.view(torch.int32)).sum().item())
+    """Expose the shared audit result in the standalone benchmark schema."""
+    result = compare_tensor_logprobs(sampler_lp, trainer_lp)
     return dict(
-        bit_diffs=diffs,
-        total_positions=int(s_flat.numel()),
-        max_abs_lp_diff=float(delta.abs().max().item()) if s_flat.numel() else 0.0,
-        mean_abs_lp_diff=float(delta.abs().mean().item()) if s_flat.numel() else 0.0,
-    )
-
-
-def compare_logits(sampler_rows, trainer_rows) -> dict[str, Any]:
-    """Compare full-vocabulary FP32 sampler vs trainer logits and compute FP64 KL per position."""
-    import torch
-
-    assert trainer_rows.shape == sampler_rows.shape, (trainer_rows.shape, sampler_rows.shape)
-    lp = sampler_rows.double().log_softmax(-1)
-    lq = trainer_rows.double().log_softmax(-1)
-    return dict(
-        logit_mismatches=int((trainer_rows.view(torch.int32) != sampler_rows.view(torch.int32)).sum().item()),
-        max_logit_diff=float((trainer_rows - sampler_rows).abs().max().item()),
-        kl_per_position=(lp.exp() * (lp - lq)).sum(-1).tolist(),
-    )
-
-
-def reduce_kl0_stats(local_stats: dict[str, Any], device: Any = "cuda") -> dict[str, Any]:
-    """Sum bit_diffs/total_positions and take max_abs_lp_diff across distributed ranks."""
-    import torch
-    import torch.distributed as dist
-
-    kv = torch.tensor(
-        [
-            float(local_stats["bit_diffs"]),
-            float(local_stats["total_positions"]),
-            float(local_stats["max_abs_lp_diff"]),
-        ],
-        dtype=torch.float64,
-        device=device,
-    )
-    dist.all_reduce(kv[:2], op=dist.ReduceOp.SUM)
-    dist.all_reduce(kv[2:], op=dist.ReduceOp.MAX)
-    return dict(
-        bit_diffs=int(kv[0].item()),
-        total_positions=int(kv[1].item()),
-        max_abs_lp_diff=float(kv[2].item()),
-    )
-
-
-def merge_kl0_rep_stats(
-    acc: dict[str, Any] | None,
-    rep_stats: dict[str, Any],
-    rep: int,
-) -> dict[str, Any]:
-    """Accumulate per-repetition KL0 audit statistics (e.g., rep=0 capture + rep=1 replay)."""
-    if acc is None:
-        return dict(
-            bit_diffs=int(rep_stats["bit_diffs"]),
-            total_positions=int(rep_stats["total_positions"]),
-            max_abs_lp_diff=float(rep_stats["max_abs_lp_diff"]),
-            checked_reps=[rep],
-        )
-    return dict(
-        bit_diffs=int(acc["bit_diffs"]) + int(rep_stats["bit_diffs"]),
-        total_positions=int(acc["total_positions"]) + int(rep_stats["total_positions"]),
-        max_abs_lp_diff=max(float(acc["max_abs_lp_diff"]), float(rep_stats["max_abs_lp_diff"])),
-        checked_reps=[*acc["checked_reps"], rep],
+        bit_diffs=result.bit_diffs,
+        total_positions=result.positions,
+        max_abs_lp_diff=result.max_abs,
+        mean_abs_lp_diff=float((trainer_lp - sampler_lp).abs().mean().item()),
     )
 
 

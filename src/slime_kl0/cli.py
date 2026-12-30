@@ -2,15 +2,20 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from .audit import Trace, compare
+from .audit.layerwise import summarize_layers
 from .backends import Backend
+from .config import AuditPolicy, resolve_policy
 
 
-def audit_file(path: Path, backend: Backend, *, strict: bool = False) -> dict:
+def audit_file(path: Path, backend: Backend, *, strict: bool = False, policy: str | None = None) -> dict:
     backend.require_available()
+    if strict and policy == "report":
+        raise ValueError("strict and report are mutually exclusive")
+    selected = resolve_policy(backend, "strict" if strict else policy)
     seen = set()
     positions = diffs = 0
     max_abs = 0.0
@@ -34,12 +39,21 @@ def audit_file(path: Path, backend: Backend, *, strict: bool = False) -> dict:
             diffs += result.bit_diffs
             max_abs = max(max_abs, result.max_abs)
             if first_diff is None and result.first_diff is not None:
-                first_diff = dict(line=number, response_index=result.first_diff)
+                first_diff = {"line": number, "response_index": result.first_diff}
     if not seen:
         raise ValueError("audit file contains no samples")
-    return dict(backend=backend.value, mode=backend.mode, strict=strict or backend.strict,
-                requests=len(seen), positions=positions, bit_diffs=diffs, max_abs=max_abs,
-                first_diff=first_diff, exact=diffs == 0)
+    return {
+        "backend": backend.value,
+        "mode": backend.mode,
+        "strict": selected is AuditPolicy.STRICT,
+        "policy": selected.value,
+        "requests": len(seen),
+        "positions": positions,
+        "bit_diffs": diffs,
+        "max_abs": max_abs,
+        "first_diff": first_diff,
+        "exact": diffs == 0,
+    }
 
 
 def main(argv=None) -> int:
@@ -48,15 +62,31 @@ def main(argv=None) -> int:
     audit = commands.add_parser("audit", help="compare paired JSONL traces")
     audit.add_argument("path", type=Path)
     audit.add_argument("--backend", choices=[b.value for b in Backend], required=True)
-    audit.add_argument("--strict", action="store_true", help="also fail on drift for separate engines")
+    group = audit.add_mutually_exclusive_group()
+    group.add_argument("--policy", choices=[p.value for p in AuditPolicy])
+    group.add_argument(
+        "--strict",
+        action="store_const",
+        dest="policy",
+        const="strict",
+        help="fail on any observed bit difference",
+    )
+    layers = commands.add_parser("layerwise", help="check the upstream layer comparator JSON")
+    layers.add_argument("path", type=Path)
+    layers.add_argument("--layers", type=int, required=True, help="expected decoder layer count")
     args = parser.parse_args(argv)
     try:
-        report = audit_file(args.path, Backend(args.backend), strict=args.strict)
-    except (OSError, ValueError, NotImplementedError) as exc:
+        if args.command == "layerwise":
+            report = summarize_layers(json.loads(args.path.read_text()), expected_layers=args.layers)
+            failed = not report["zero_abs"]
+        else:
+            report = audit_file(args.path, Backend(args.backend), policy=args.policy)
+            failed = report["strict"] and not report["exact"]
+    except (OSError, TypeError, ValueError, OverflowError, NotImplementedError) as exc:
         print(f"Audit failed: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(report, allow_nan=False))
-    return int(report["strict"] and not report["exact"])
+    return int(failed)
 
 
 if __name__ == "__main__":
