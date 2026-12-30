@@ -1,0 +1,80 @@
+# KL0 for slime
+
+Compare the log probability of each sampled token with the probability Megatron
+computes during training. Use the same policy version, prompt and response on
+both sides. KL0 checks FP32 bit equality, including the sign of zero.
+
+Slime-KL0 is an independent project for [slime](https://github.com/THUDM/slime).
+It includes its own shared Megatron execution code. The audit tools run on a CPU
+with Python 3.10 or later and have no third-party dependencies.
+
+| Rollout and training | Available today | Audit policy |
+| --- | --- | --- |
+| Shared Megatron | Standalone rollout and training scripts, plus an adapter for an initialized actor | Fail on any differing token |
+| SGLang + Megatron | Read existing slime samples or SGLang responses and compare with Megatron replay | Report differences or enable strict checks |
+| vLLM + Megatron | Planned | No adapter yet |
+
+The standalone scripts use slime training components. Integration with the
+slime Ray training loop and automated dual-engine weight updates is in progress.
+
+## Try a CPU audit
+
+From the repository root in an activated Python environment, run
+
+```bash
+python -m pip install -e .
+slime-kl0 audit --backend shared_megatron examples/shared.jsonl
+slime-kl0 audit --backend sglang examples/sglang.jsonl
+```
+
+Both examples are synthetic. The shared example matches at all three positions.
+The SGLang example deliberately differs at one of two positions by 0.125.
+Add `--strict` to make that difference return exit code 1. Invalid or
+incomparable evidence returns 2 in either mode.
+
+## Audit an existing slime rollout
+
+Capture the sample before training recomputes probabilities. Supply the
+training-side tokens, version and log probabilities independently.
+
+```python
+from slime_kl0 import Trace, compare
+from slime_kl0.integrations.slime import from_sample
+
+rollout = from_sample(sample, request_id=request_id)
+training = Trace(replay_id, replay_version, tuple(replay_tokens), tuple(replay_logprobs))
+result = compare(rollout, training)
+print(result.bit_diffs, result.positions, result.max_abs)
+```
+
+See [trace requirements and integration examples](docs/integration.md)
+for versioning, engine lifecycle and token alignment.
+
+## Exercise the shared model
+
+Use a compatible slime and Megatron-LM environment with PyTorch, Triton,
+Transformer Engine, FLA, TileLang and the GLM-5.3-Flash model plugin.
+The `shared` extra installs small Python utilities. Supply the GPU stack
+separately. Use four available H200 GPUs, a four-layer GLM-5.3-Flash
+checkpoint and a new output directory.
+
+```bash
+python -m pip install -e '.[shared]'
+SLIME_ROOT=/path/to/slime MEGATRON_ROOT=/path/to/Megatron-LM \
+GPUS=0,1,2,3 HF_CHECKPOINT=/path/to/checkpoint \
+PROMPT_DATA=/path/to/prompts.jsonl RUN_DIR=/path/to/new-run \
+CASES=16:4 REPEATS=1 CHECK_KL0=1 STRICT_KL0=1 bash scripts/run_e2e.sh
+```
+
+Each input line should contain a `prompt` array with text in `prompt[0].content`.
+The example generates 16 tokens for each of four requests. It checks rollout
+and replay before and after an optimizer update. Inspect the generated
+`piecewise_graph_summary.json` for the measured positions and differences.
+
+## Development
+
+```bash
+PYTHONPATH=src python3 -B -m unittest discover -s tests -v
+```
+
+[Apache-2.0](LICENSE) · [Source attribution](NOTICE)

@@ -1,0 +1,9 @@
+Slime-KL0 (KL0 for slime)
+
+The shared Megatron implementation under src/slime_kl0/megatron, its
+standalone scripts and accompanying tests derive from XcoreSigma/Megatron-KL0
+at a6400ffb731985d6a81585ee7bd0e322400f95af, licensed under Apache-2.0.
+https://github.com/XcoreSigma/Megatron-KL0/tree/a6400ffb731985d6a81585ee7bd0e322400f95af
+
+Changes include an independent package namespace, launch entry points,
+instrumentation names, environment settings and architecture checks.

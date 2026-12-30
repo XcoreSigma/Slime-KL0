@@ -1,0 +1,1 @@
+{"backend":"sglang","rollout":{"request_id":"r1","weight_version":"0","tokens":[1,25,67,8],"logprobs":[-0.25,-1.5]},"training":{"request_id":"r1","weight_version":"0","tokens":[1,25,67,8],"logprobs":[-0.25,-1.625]}}

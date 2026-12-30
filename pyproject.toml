@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slime-kl0"
+version = "0.1.0.dev0"
+description = "Sampled-token consistency audits and shared Megatron rollout adapters for slime"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+shared = ["blake3", "numpy", "safetensors"]
+
+[project.scripts]
+slime-kl0 = "slime_kl0.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
