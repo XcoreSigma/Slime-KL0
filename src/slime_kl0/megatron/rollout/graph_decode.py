@@ -20,6 +20,7 @@ from functools import lru_cache
 import torch
 from torch.nn import functional as F
 
+from slime_kl0.models.glm53_flash import graph_layout
 from slime_kl0.megatron.determinism.tiled import get_raw_forward
 from slime_kl0.megatron.integrations import glm5
 from slime_kl0.megatron.kernels.fast_dsa import select_indices_from_scores, triton_indexer_scores
@@ -101,6 +102,8 @@ class PiecewiseGraphDecoder:
 
         self.model = model
         self.gpt = glm5.unwrap_gpt_model(model)
+        self.layers = list(self.gpt.decoder.layers)
+        self.is_kda = graph_layout(self.layers, g5n_attn)
         self.batch_size = batch_size
         self.tile = tile
         self.max_seq_len = max_seq_len
@@ -113,13 +116,9 @@ class PiecewiseGraphDecoder:
         self.cache = BatchedDualRolloutV2(
             model, batch_size=batch_size, tile=tile, max_seq_len=max_seq_len, mask_dummy=mask_dummy
         )
-        self.layers = list(self.gpt.decoder.layers)
-        assert len(self.layers) == 4
         kda_map = {c.layer: c for c in self.cache.kda_layers}
         dsa_map = {c.layer: c for c in self.cache.dsa_layers}
         self.layer_caches = [kda_map.get(L.self_attention) or dsa_map.get(L.self_attention) for L in self.layers]
-        self.is_kda = [isinstance(L.self_attention, g5n_attn.KimiDeltaAttention) for L in self.layers]
-        self.is_dense_mlp = [type(L.mlp).__name__ == "MLP" for L in self.layers]
 
         H_model = self.gpt.config.hidden_size
         hc_mult = self.layers[0].hf_config.hc_mult

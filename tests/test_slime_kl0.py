@@ -128,16 +128,16 @@ class TestShared(unittest.TestCase):
             generate({"q": [1]}, **self.kw)
 
     def test_no_external_engine_package(self):
-        # Fail even if a developer happened to install the separate engine locally.
+        # Disable site packages and the caller's PYTHONPATH in the child.
         code = """
 import sys
-sys.modules['megatron_kl0'] = None
+sys.path.insert(0, sys.argv[1])
 import slime_kl0
 assert 'torch' not in sys.modules
 from slime_kl0.megatron.rollout.backends import run_rollout
 from slime_kl0.megatron.training.step import run_train_step
 """
-        subprocess.run([sys.executable, "-B", "-c", code], check=True)
+        subprocess.run([sys.executable, "-I", "-S", "-B", "-c", code, str(ROOT / "src")], check=True)
 
 
 class Vector(list):
