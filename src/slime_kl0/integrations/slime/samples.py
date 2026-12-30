@@ -40,14 +40,16 @@ def from_sample(sample: Sample, *, request_id: str) -> Trace:
     mask = getattr(sample, "loss_mask", None)
     if mask is not None and (len(mask) != n or any(x != 1 for x in mask)):
         raise ValueError("masked or partial responses require explicit alignment")
-    return Trace(request_id, str(versions[0]), tuple(sample.tokens), tuple(values))
+    return Trace(
+        request_id, str(versions[0]), tuple(_to_python_list(sample.tokens)), tuple(_to_python_list(values))
+    )
 
 
 def extract_prompt_tokens(sample: Any, *, tokenizer: Any = None) -> tuple[int, ...]:
     """Extract prompt token IDs from a slime ``Sample`` prior to generation."""
     raw_tokens = getattr(sample, "tokens", None)
     resp_len = getattr(sample, "response_length", None) or 0
-    if raw_tokens:
+    if raw_tokens is not None and len(raw_tokens):
         seq = [int(t) for t in _to_python_list(raw_tokens)]
         if resp_len:
             if type(resp_len) is not int or resp_len < 0 or resp_len >= len(seq):
@@ -90,7 +92,9 @@ def _resolve_sample_status(sample: Any, *, stop_reason: str | None, status: Any)
             return status_enum.TRUNCATED
         if hasattr(status_enum, "COMPLETED"):
             return status_enum.COMPLETED
-    return "completed" if stop_reason == "eos" else ("truncated" if stop_reason == "max_tokens" else stop_reason)
+    return (
+        "completed" if stop_reason == "eos" else ("truncated" if stop_reason == "max_tokens" else stop_reason)
+    )
 
 
 def apply_trace_to_sample(
@@ -142,6 +146,66 @@ def apply_trace_to_sample(
     return sample
 
 
+def _identifier(value: Any, field: str) -> str:
+    if type(value) not in (int, str) or not str(value).strip():
+        raise ValueError(f"missing or invalid {field}")
+    return str(value)
+
+
+def _version(value: Any) -> str:
+    parts = value if isinstance(value, (list, tuple)) else [value]
+    versions = {_identifier(part, "weight_version") for part in parts}
+    if len(versions) != 1:
+        raise ValueError("sample spans missing or multiple weight_versions")
+    return versions.pop()
+
+
+def _batch_ids(data, count, request_ids, rollout_id):
+    if not count:
+        raise ValueError("rollout_data contains no sequences")
+    for field in (
+        "tokens",
+        "response_lengths",
+        "log_probs",
+        "rollout_log_probs",
+        "loss_masks",
+        "weight_versions",
+        "sample_indices",
+        "kl0_request_ids",
+    ):
+        if data.get(field) is not None and len(data[field]) != count:
+            raise ValueError(f"{field} length does not match rollout_data")
+    ids = request_ids if request_ids is not None else data.get("kl0_request_ids")
+    if ids is None and data.get("sample_indices") is not None:
+        ids = [
+            f"r{rollout_id}-idx{_identifier(i, 'sample index')}"
+            for i in _to_python_list(data["sample_indices"])
+        ]
+    if not isinstance(ids, (list, tuple)) or len(ids) != count:
+        raise ValueError("expected one request ID per sequence")
+    ids = [_identifier(i, "request ID") for i in ids]
+    if len(set(ids)) != count:
+        raise ValueError("duplicate request IDs")
+    if request_ids is not None and data.get("kl0_request_ids") is not None:
+        if ids != [str(v) for v in data["kl0_request_ids"]]:
+            raise ValueError("request IDs disagree with rollout_data")
+    return ids
+
+
+def _response(data, idx):
+    seq = tuple(_to_python_list(data["tokens"][idx]))
+    n = data["response_lengths"][idx]
+    if hasattr(n, "item"):
+        n = n.item()
+    if type(n) is not int or not 0 < n < len(seq):
+        raise ValueError("invalid response_length")
+    if data.get("loss_masks") is not None:
+        mask = _to_python_list(data["loss_masks"][idx])
+        if len(mask) != n or any(x != 1 for x in mask):
+            raise ValueError("masked or partial responses require explicit alignment")
+    return seq, n
+
+
 def training_traces_from_rollout_data(
     rollout_data: Mapping[str, Any],
     *,
@@ -150,69 +214,22 @@ def training_traces_from_rollout_data(
     rank: int = 0,
     rollout_id: int = 0,
 ) -> list[tuple[Trace, Trace]]:
-    """Extract ``(rollout_trace, training_trace)`` pairs from slime actor ``rollout_data``.
-
-    Designed for ``MegatronTrainRayActor.train_actor`` / ``rollout_data_postprocess`` right
-    after pre-update ``compute_log_prob`` and before ``train(...)`` steps the optimizer.
-    """
-    version = str(weight_version)
-    if not version.strip():
-        raise ValueError("missing weight_version")
-
-    tokens_list = rollout_data.get("tokens")
-    resp_lengths = rollout_data.get("response_lengths")
-    rollout_lps = rollout_data.get("rollout_log_probs")
-    train_lps = rollout_data.get("log_probs")
-    loss_masks = rollout_data.get("loss_masks")
-    batch_versions = rollout_data.get("weight_versions")
-
-    if tokens_list is None or resp_lengths is None:
-        raise ValueError("rollout_data missing tokens or response_lengths")
-    if rollout_lps is None:
-        raise ValueError("rollout_data missing original rollout_log_probs")
-    if train_lps is None:
-        raise ValueError("rollout_data missing training log_probs")
-
-    count = len(tokens_list)
-    if count == 0:
-        raise ValueError("rollout_data contains no sequences")
-    if len(resp_lengths) != count or len(rollout_lps) != count or len(train_lps) != count:
-        raise ValueError("rollout_data field lengths do not match")
-
-    ids = (
-        list(request_ids)
-        if request_ids is not None
-        else list(rollout_data.get("kl0_request_ids") or [f"r{rollout_id}-rank{rank}-s{i}" for i in range(count)])
-    )
-    if len(ids) != count:
-        raise ValueError("request_ids length does not match rollout_data")
-
-    pairs: list[tuple[Trace, Trace]] = []
-    for idx in range(count):
-        seq = tuple(int(t) for t in _to_python_list(tokens_list[idx]))
-        n = int(resp_lengths[idx])
-        r_lp = tuple(_to_python_list(rollout_lps[idx]))
-        t_lp = tuple(_to_python_list(train_lps[idx]))
-        if n <= 0 or n >= len(seq):
-            raise ValueError(f"invalid response_length {n} for sequence length {len(seq)}")
+    """Require independent rollout evidence before comparing trainer scores."""
+    version = _identifier(weight_version, "training weight_version")
+    for key in ("tokens", "response_lengths", "rollout_log_probs", "log_probs", "weight_versions"):
+        if rollout_data.get(key) is None:
+            raise ValueError(f"rank {rank} rollout_data missing {key}")
+    ids = _batch_ids(rollout_data, len(rollout_data["tokens"]), request_ids, rollout_id)
+    pairs = []
+    for idx, req_id in enumerate(ids):
+        seq, n = _response(rollout_data, idx)
+        r_lp = tuple(_to_python_list(rollout_data["rollout_log_probs"][idx]))
+        t_lp = tuple(_to_python_list(rollout_data["log_probs"][idx]))
         if len(r_lp) != n or len(t_lp) != n:
             raise ValueError("rollout_log_probs and training log_probs must match response_length")
-        if loss_masks is not None:
-            mask = _to_python_list(loss_masks[idx])
-            if len(mask) != n or any(int(x) != 1 for x in mask):
-                raise ValueError("masked or partial responses require explicit alignment")
-        sample_version = version
-        if batch_versions is not None:
-            raw_v = batch_versions[idx]
-            if isinstance(raw_v, (list, tuple)):
-                if not raw_v or len({str(v) for v in raw_v}) != 1:
-                    raise ValueError("sample spans missing or multiple weight versions")
-                sample_version = str(raw_v[0])
-            else:
-                sample_version = str(raw_v)
-            if sample_version != version:
-                raise ValueError(f"rollout_data weight_version {sample_version!r} != expected {version!r}")
-        req_id = str(ids[idx])
+        sample_version = _version(rollout_data["weight_versions"][idx])
+        if sample_version != version:
+            raise ValueError(f"rollout_data weight_version {sample_version!r} != expected {version!r}")
         pairs.append((Trace(req_id, sample_version, seq, r_lp), Trace(req_id, version, seq, t_lp)))
     return pairs
 

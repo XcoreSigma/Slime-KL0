@@ -10,7 +10,7 @@ from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...backends.sglang import from_response as sglang_from_response
-from .samples import _to_python_list, from_sample
+from .samples import _batch_ids, _identifier, _response, _to_python_list, _version, from_sample
 
 
 class DualEngineAuditError(RuntimeError):
@@ -38,7 +38,8 @@ class DualEngineAuditReport:
     @property
     def exact(self) -> bool:
         return (
-            self.bit_diffs == 0
+            self.positions > 0
+            and self.bit_diffs == 0
             and not self.missing_rollout_ids
             and not self.version_mismatches
             and not self.in_transit_mutations
@@ -77,7 +78,6 @@ class DualEngineAuditRecorder:
             raise ValueError(f"unsupported dual-engine audit backend: {backend!r}")
         self.backend = backend
         self._rollout_traces: dict[tuple[int | None, str], Trace] = {}
-        self._rollout_by_id: dict[str, Trace] = {}
         self._sample_counter = 0
         self.reports: list[DualEngineAuditReport] = []
         self.pairs: list[tuple[Trace, Trace]] = []
@@ -97,8 +97,7 @@ class DualEngineAuditRecorder:
         )
         self._sample_counter += 1
         trace = from_sample(sample, request_id=req_id)
-        self._rollout_traces[(rollout_id, req_id)] = trace
-        self._rollout_by_id[req_id] = trace
+        self._remember(rollout_id, trace)
         return trace
 
     def record_sglang_response(
@@ -111,15 +110,17 @@ class DualEngineAuditRecorder:
     ) -> Trace:
         """Snapshot a raw non-streaming SGLang HTTP response directly."""
         trace = sglang_from_response(response, request_id=request_id, prompt_tokens=prompt_tokens)
-        self._rollout_traces[(rollout_id, request_id)] = trace
-        self._rollout_by_id[request_id] = trace
+        self._remember(rollout_id, trace)
         return trace
 
+    def _remember(self, rollout_id, trace):
+        key = (rollout_id, trace.request_id)
+        if key in self._rollout_traces:
+            raise ValueError(f"duplicate rollout evidence for {key}")
+        self._rollout_traces[key] = trace
+
     def get_rollout_trace(self, request_id: str, *, rollout_id: int | None = None) -> Trace | None:
-        trace = self._rollout_traces.get((rollout_id, request_id))
-        if trace is not None:
-            return trace
-        return self._rollout_by_id.get(request_id)
+        return self._rollout_traces.get((rollout_id, request_id))
 
     def audit_training_batch(
         self,
@@ -138,10 +139,7 @@ class DualEngineAuditRecorder:
         by inheriting the rollout's own label. Never mutates ``rollout_data`` and never substitutes
         trainer logprobs for missing rollout logprobs.
         """
-        train_ver = str(training_weight_version)
-        if not train_ver.strip():
-            raise ValueError("missing explicit training_weight_version for dual-engine audit")
-
+        train_ver = _identifier(training_weight_version, "explicit training_weight_version")
         tokens_list = rollout_data.get("tokens")
         resp_lengths = rollout_data.get("response_lengths")
         train_lps = rollout_data.get("log_probs")
@@ -151,23 +149,8 @@ class DualEngineAuditRecorder:
         if tokens_list is None or resp_lengths is None or train_lps is None:
             raise ValueError("rollout_data missing tokens, response_lengths, or training log_probs")
         count = len(tokens_list)
-        if len(resp_lengths) != count or len(train_lps) != count:
-            raise ValueError("rollout_data field lengths do not match")
-
-        ids = (
-            [str(x) for x in request_ids]
-            if request_ids is not None
-            else [
-                str(x)
-                for x in (
-                    rollout_data.get("kl0_request_ids")
-                    or [f"r{rollout_id}-idx{i}" for i in range(count)]
-                )
-            ]
-        )
-        if len(ids) != count:
-            raise ValueError("request_ids length does not match rollout_data")
-
+        ids = _batch_ids(rollout_data, count, request_ids, rollout_id)
+        pairs = []
         positions = 0
         bit_diffs = 0
         max_abs = 0.0
@@ -179,23 +162,17 @@ class DualEngineAuditRecorder:
 
         for idx in range(count):
             req_id = ids[idx]
-            seq = tuple(int(t) for t in _to_python_list(tokens_list[idx]))
-            n = int(resp_lengths[idx])
+            seq, n = _response(rollout_data, idx)
             t_lp = tuple(_to_python_list(train_lps[idx]))
 
+            if len(t_lp) != n:
+                raise ValueError("training log_probs length does not match response_length")
             rollout_trace = self.get_rollout_trace(req_id, rollout_id=rollout_id)
             if rollout_trace is None:
                 if batch_rollout_lps is None or batch_versions is None:
                     missing_ids.append(req_id)
                     continue
-                raw_v = batch_versions[idx]
-                if isinstance(raw_v, (list, tuple)):
-                    if not raw_v or len({str(v) for v in raw_v}) != 1:
-                        missing_ids.append(req_id)
-                        continue
-                    v_str = str(raw_v[0])
-                else:
-                    v_str = str(raw_v)
+                v_str = _version(batch_versions[idx])
                 r_lp = tuple(_to_python_list(batch_rollout_lps[idx]))
                 if len(r_lp) != n:
                     missing_ids.append(req_id)
@@ -210,6 +187,8 @@ class DualEngineAuditRecorder:
                 else:
                     in_transit_mutations.append(req_id)
 
+            if batch_versions is not None and _version(batch_versions[idx]) != rollout_trace.weight_version:
+                raise ValueError("in-transit weight_version mismatch")
             if rollout_trace.weight_version != train_ver:
                 version_mismatches.append((req_id, rollout_trace.weight_version, train_ver))
                 continue
@@ -217,7 +196,7 @@ class DualEngineAuditRecorder:
             train_trace = Trace(req_id, train_ver, seq, t_lp)
             res = compare(rollout_trace, train_trace)
             per_request[req_id] = res
-            self.pairs.append((rollout_trace, train_trace))
+            pairs.append((rollout_trace, train_trace))
             positions += res.positions
             bit_diffs += res.bit_diffs
             max_abs = max(max_abs, res.max_abs)
@@ -240,6 +219,7 @@ class DualEngineAuditRecorder:
             per_request=per_request,
         )
         self.reports.append(report)
+        self.pairs.extend(pairs)
 
         if fail_on_missing and (missing_ids or version_mismatches or in_transit_mutations):
             raise DualEngineAuditError(
@@ -257,6 +237,10 @@ class DualEngineAuditRecorder:
 
     def write_jsonl(self, path: str | Path) -> Path:
         """Write collected ``(rollout, training)`` pairs in ``slime-kl0 audit`` JSONL format."""
+        if not self.pairs or any(
+            r.missing_rollout_ids or r.version_mismatches or r.in_transit_mutations for r in self.reports
+        ):
+            raise DualEngineAuditError("cannot export incomplete or corrupted audit evidence")
         target = Path(path)
         lines = [
             json.dumps(
@@ -282,14 +266,13 @@ def make_rollout_sample_hook(
 ) -> Callable[..., Any]:
     """Build a slime ``--rollout-sample-hook-path`` callable for audit-only snapshotting."""
 
-    def sample_hook(args: Any, sample: Any, *, rollout_id: int | None = None, evaluation: bool = False) -> Any:
+    def sample_hook(
+        args: Any, sample: Any, *, rollout_id: int | None = None, evaluation: bool = False
+    ) -> Any:
         if evaluation and ignore_eval:
             return sample
         req_id = request_id_fn(sample, rollout_id) if request_id_fn is not None else None
-        trace = recorder.record_sample(sample, rollout_id=rollout_id, request_id=req_id)
-        meta = getattr(sample, "metadata", None)
-        if isinstance(meta, dict):
-            meta.setdefault("kl0_request_id", trace.request_id)
+        recorder.record_sample(sample, rollout_id=rollout_id, request_id=req_id)
         return sample
 
     return sample_hook
@@ -333,3 +316,44 @@ __all__ = [
     "make_rollout_data_postprocess_hook",
     "make_rollout_sample_hook",
 ]
+
+
+def capture_sample(args, sample, *, rollout_id=None, evaluation=False):
+    """Importable slime hook for one original SGLang observation per sample."""
+    from .evidence import save_sample
+
+    if not evaluation:
+        save_sample(getattr(args, "kl0_trace_dir", None), rollout_id, sample)
+    return sample
+
+
+def audit_batch(args, rollout_id, rollout_data):
+    """Importable trainer hook. A job must provide its own current policy version."""
+    from tempfile import TemporaryDirectory
+    import os
+
+    from ...backends import Backend
+    from ...config import AuditPolicy, resolve_policy
+    from .evidence import load_batch
+
+    directory = getattr(args, "kl0_trace_dir", None)
+    batch = load_batch(directory, rollout_id, rollout_data)
+    policy = resolve_policy(Backend.SGLANG, getattr(args, "kl0_audit_policy", None))
+    rank = getattr(args, "rank", None)
+    if type(rank) is not int or rank < 0:
+        raise ValueError("expected an explicit global training rank")
+    recorder = DualEngineAuditRecorder()
+    report = recorder.audit_training_batch(
+        rollout_id,
+        batch,
+        training_weight_version=getattr(args, "kl0_training_weight_version", None),
+        rank=rank,
+        fail_on_missing=True,
+    )
+    root = Path(directory) / f"rollout-{rollout_id}"
+    target = root / f"rank-{rank}.jsonl"
+    with TemporaryDirectory(dir=root) as tmp:
+        os.link(recorder.write_jsonl(Path(tmp) / target.name), target)
+    if policy is AuditPolicy.STRICT and not report.exact:
+        raise DualEngineAuditError(f"{report.bit_diffs}/{report.positions} bit differences in {target}")
+    return report
