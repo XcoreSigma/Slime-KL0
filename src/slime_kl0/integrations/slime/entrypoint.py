@@ -1,0 +1,354 @@
+"""Top-level upstream slime/Ray entrypoints and cross-process actor-handle binding.
+
+Upstream ``slime`` (``d07f0eb1``) runs the driver (``slime/train.py``) and ``RolloutManager``
+(``slime/ray/rollout.py``) in separate Ray processes and loads ``--rollout-function-path`` /
+``--rollout-data-postprocess-path`` via ``load_function()`` (module-level callables only).
+
+This module provides:
+1. ``validate_shared_ray_args(args)``: fail-closed validation of the supported synchronous
+   shared-Megatron mode (explicitly rejecting unsupported offload/release/eval/async modes
+   and requiring ``get_mismatch_metrics=True`` + ``kl0_trace_dir`` for pre-update audits).
+2. ``create_shared_training_models(...)`` + ``bind_shared_actors(...)`` / ``resolve_shared_actors(...)``
+   / ``unbind_shared_actors(...)``: reuses upstream ``create_training_models(..., actor_cls=...)``,
+   extracts the real ``RayTrainGroup`` actor handles, and publishes them through a named Ray
+   registry actor so ``RolloutManager`` resolves real handles across processes.
+3. Top-level ``generate_shared_rollout(args, rollout_id, data_source, evaluation=False)`` and
+   ``shared_rollout_postprocess(args, rollout_id, rollout_data)`` directly usable as
+   ``--rollout-function-path`` and ``--rollout-data-postprocess-path``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from .shared_actor import (
+    audit_shared_rollout_data,
+    create_shared_megatron_actor_cls,
+    make_shared_rollout_fn,
+)
+
+SHARED_ROLLOUT_FUNCTION_PATH = "slime_kl0.integrations.slime.entrypoint.generate_shared_rollout"
+SHARED_POSTPROCESS_HOOK_PATH = "slime_kl0.integrations.slime.entrypoint.shared_rollout_postprocess"
+DEFAULT_ACTOR_REGISTRY_NAMESPACE = "slime_kl0"
+
+# Explicit in-process registry used ONLY when ``use_ray=False`` (CPU tests / single-process doubles).
+_LOCAL_ACTOR_REGISTRIES: dict[tuple[str, str], tuple[Any, ...]] = {}
+# Strong references to Ray named registry actor handles kept alive until ``unbind_shared_actors()``.
+_RAY_REGISTRY_HANDLES: dict[tuple[str, str], Any] = {}
+
+
+def _handles_use_ray(handles: Sequence[Any]) -> bool:
+    return bool(handles) and hasattr(getattr(handles[0], "generate_shared_rollout", None), "remote")
+
+
+def validate_shared_ray_args(
+    args: Any,
+    *,
+    require_trace_dir: bool = True,
+    require_rollout_function_path: bool = False,
+) -> None:
+    """Validate that ``args`` selects the supported synchronous shared-Megatron Ray mode.
+
+    Explicitly fails closed on unsupported offload, release, eval, async, critic, or external
+    SGLang combinations instead of silently falling back or skipping pre-update audits.
+    """
+    if getattr(args, "offload_train", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --offload-train")
+    if getattr(args, "offload_rollout", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --offload-rollout")
+    if getattr(args, "release_train", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --release-train")
+    if getattr(args, "eval_interval", None) is not None:
+        raise NotImplementedError("shared Megatron KL0 does not support --eval-interval")
+    if getattr(args, "use_critic", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --use-critic yet")
+    if getattr(args, "use_fault_tolerance", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --use-fault-tolerance")
+    if getattr(args, "fully_async", False) or getattr(args, "rollout_mode", None) == "async":
+        raise NotImplementedError("shared Megatron KL0 only supports synchronous rollout mode")
+    if getattr(args, "debug_rollout_only", False) or getattr(args, "debug_train_only", False):
+        raise ValueError("shared Megatron KL0 requires joint rollout and training (not debug_*_only)")
+    if getattr(args, "rollout_external", False):
+        raise ValueError("shared Megatron KL0 cannot be combined with --rollout-external")
+    if int(getattr(args, "rollout_num_gpus", 0) or 0) != 0:
+        raise ValueError("shared Megatron KL0 requires --rollout-num-gpus 0 (no separate SGLang engines)")
+
+    transport = getattr(args, "rollout_data_transport", "object-store")
+    if transport is not None and transport != "object-store":
+        raise NotImplementedError(
+            f"shared Megatron KL0 only supports rollout_data_transport='object-store', got {transport!r}"
+        )
+
+    if int(getattr(args, "tensor_model_parallel_size", 1) or 1) != 1:
+        raise ValueError("shared Megatron KL0 requires tensor_model_parallel_size=1")
+    if int(getattr(args, "pipeline_model_parallel_size", 1) or 1) != 1:
+        raise ValueError("shared Megatron KL0 requires pipeline_model_parallel_size=1")
+    if int(getattr(args, "context_parallel_size", 1) or 1) != 1:
+        raise ValueError("shared Megatron KL0 requires context_parallel_size=1")
+    if getattr(args, "rollout_temperature", 1) != 1:
+        raise ValueError("shared Megatron KL0 requires rollout_temperature=1")
+
+    if require_rollout_function_path:
+        fn_path = getattr(args, "rollout_function_path", None)
+        if fn_path != SHARED_ROLLOUT_FUNCTION_PATH:
+            raise ValueError(
+                f"expected rollout_function_path={SHARED_ROLLOUT_FUNCTION_PATH!r}, got {fn_path!r}"
+            )
+
+    if getattr(args, "kl0_enable_train_audit", True):
+        # Upstream MegatronTrainRayActor.train_actor skips independent pre-update compute_log_prob
+        # under can_reuse_log_probs_in_loss unless get_mismatch_metrics=True.
+        if not getattr(args, "get_mismatch_metrics", False):
+            raise ValueError(
+                "shared Megatron KL0 pre-update audit requires --get-mismatch-metrics (get_mismatch_metrics=True) "
+                "so MegatronTrainRayActor computes independent pre-update log_probs before train()"
+            )
+        if require_trace_dir:
+            trace_dir = getattr(args, "kl0_trace_dir", None)
+            if not trace_dir or not str(trace_dir).strip():
+                raise ValueError(
+                    "shared Megatron KL0 requires a job-specific shared filesystem path in args.kl0_trace_dir "
+                    "(BatchBuilder.split_by_dp forwards sample_indices without weight_versions)"
+                )
+
+
+def extract_actor_handles(actor_model: Any) -> tuple[Any, ...]:
+    """Extract real Ray actor handles from upstream ``RayTrainGroup`` or an explicit sequence."""
+    if isinstance(actor_model, Sequence) and not isinstance(actor_model, (str, bytes)):
+        handles = tuple(actor_model)
+    else:
+        raw = getattr(actor_model, "_actor_handlers", None)
+        if raw is None:
+            raw = getattr(actor_model, "actor_handlers", None)
+        if raw is None:
+            raise TypeError(
+                f"cannot extract Ray actor handles from {type(actor_model).__name__}: "
+                "expected RayTrainGroup._actor_handlers"
+            )
+        handles = tuple(raw)
+    if not handles:
+        raise ValueError("actor group contains no actor handles")
+    return handles
+
+
+def _create_ray_registry_actor(registry_name: str, namespace: str, handles: tuple[Any, ...]) -> Any:
+    import ray
+
+    @ray.remote(num_cpus=0)
+    class _SharedActorRegistry:
+        def __init__(self, actors: list[Any]) -> None:
+            self._actors = list(actors)
+
+        def get_actors(self) -> list[Any]:
+            return list(self._actors)
+
+    return _SharedActorRegistry.options(
+        name=registry_name,
+        namespace=namespace,
+        num_cpus=0,
+    ).remote(list(handles))
+
+
+def bind_shared_actors(
+    actor_model_or_handles: Any,
+    *,
+    registry_name: str,
+    namespace: str = DEFAULT_ACTOR_REGISTRY_NAMESPACE,
+    use_ray: bool | None = None,
+) -> Any:
+    """Publish real actor handles for cross-process lookup by ``generate_shared_rollout``.
+
+    - When ``use_ray=True`` (or handles are real Ray actor handles), creates a named Ray actor
+      in ``namespace`` holding the handle list so the separate ``RolloutManager`` process can
+      resolve them via ``ray.get_actor(registry_name, namespace=namespace)``.
+    - When ``use_ray=False`` (local CPU doubles), stores them in the explicit local registry.
+    """
+    if not isinstance(registry_name, str) or not registry_name.strip():
+        raise ValueError("registry_name must be a non-empty string")
+    handles = extract_actor_handles(actor_model_or_handles)
+    ray_mode = _handles_use_ray(handles) if use_ray is None else bool(use_ray)
+    if ray_mode:
+        registry_actor = _create_ray_registry_actor(registry_name, namespace, handles)
+        _RAY_REGISTRY_HANDLES[(namespace, registry_name)] = registry_actor
+        return registry_actor
+    _LOCAL_ACTOR_REGISTRIES[(namespace, registry_name)] = handles
+    return handles
+
+
+def resolve_shared_actors(
+    registry_name: str,
+    *,
+    namespace: str = DEFAULT_ACTOR_REGISTRY_NAMESPACE,
+    use_ray: bool | None = None,
+) -> tuple[Any, ...]:
+    """Resolve previously bound shared actor handles inside ``RolloutManager``."""
+    if not isinstance(registry_name, str) or not registry_name.strip():
+        raise ValueError("missing args.kl0_actor_registry_name for shared Megatron rollout")
+    key = (namespace, registry_name)
+    if use_ray is not True and key in _LOCAL_ACTOR_REGISTRIES:
+        return _LOCAL_ACTOR_REGISTRIES[key]
+    if use_ray is False:
+        raise RuntimeError(f"shared actor registry {namespace}/{registry_name!r} is not bound")
+
+    import ray
+
+    registry_actor = ray.get_actor(registry_name, namespace=namespace)
+    handles = tuple(ray.get(registry_actor.get_actors.remote()))
+    if not handles:
+        raise RuntimeError(f"shared actor registry {namespace}/{registry_name!r} returned no actor handles")
+    return handles
+
+
+def unbind_shared_actors(
+    registry_name: str,
+    *,
+    namespace: str = DEFAULT_ACTOR_REGISTRY_NAMESPACE,
+    use_ray: bool | None = None,
+) -> None:
+    """Tear down a bound local or Ray named actor registry."""
+    key = (namespace, registry_name)
+    if key in _LOCAL_ACTOR_REGISTRIES:
+        del _LOCAL_ACTOR_REGISTRIES[key]
+        if use_ray is not True:
+            return
+    if use_ray is False:
+        return
+
+    import ray
+
+    registry_actor = _RAY_REGISTRY_HANDLES.get(key)
+    if registry_actor is None:
+        registry_actor = ray.get_actor(registry_name, namespace=namespace)
+    try:
+        ray.kill(registry_actor, no_restart=True)
+    finally:
+        _RAY_REGISTRY_HANDLES.pop(key, None)
+
+
+def create_shared_training_models(
+    args: Any,
+    pgs: Any,
+    rollout_manager: Any,
+    *,
+    registry_name: str | None = None,
+    namespace: str | None = None,
+    create_training_models_fn: Callable[..., tuple[Any, Any]] | None = None,
+    base_actor_cls: type | None = None,
+    use_ray: bool | None = None,
+) -> tuple[Any, Any]:
+    """Create shared-KL0 Megatron actors via upstream ``create_training_models(actor_cls=...)``.
+
+    Requires ``args.kl0_actor_registry_name`` (and optional ``args.kl0_actor_registry_namespace``)
+    to be configured BEFORE ``create_rollout_manager(args, ...)`` deepcopies ``args``, so the
+    separate ``RolloutManager`` process resolves the exact same registry. Holds a strong reference
+    to the named Ray registry actor until ``unbind_shared_actors(...)`` is called.
+    """
+    validate_shared_ray_args(args, require_trace_dir=True)
+    args_name = getattr(args, "kl0_actor_registry_name", None)
+    if not isinstance(args_name, str) or not args_name.strip():
+        raise ValueError(
+            "args.kl0_actor_registry_name must be configured before create_rollout_manager(args, ...) "
+            "so RolloutManager receives the same registry name"
+        )
+    if registry_name is not None and registry_name != args_name:
+        raise ValueError(
+            f"registry_name {registry_name!r} does not match args.kl0_actor_registry_name {args_name!r}"
+        )
+    args_ns = getattr(args, "kl0_actor_registry_namespace", None)
+    resolved_ns = args_ns if args_ns is not None else DEFAULT_ACTOR_REGISTRY_NAMESPACE
+    if namespace is not None and namespace != resolved_ns:
+        raise ValueError(
+            f"namespace {namespace!r} does not match args.kl0_actor_registry_namespace {resolved_ns!r}; "
+            "configure args.kl0_actor_registry_namespace before create_rollout_manager(args, ...)"
+        )
+    args.kl0_shared_mode = True
+
+    factory = create_training_models_fn
+    if factory is None:
+        from slime.ray.placement_group import create_training_models
+
+        factory = create_training_models
+
+    actor_cls = create_shared_megatron_actor_cls(base_actor_cls)
+    actor_model, critic_model = factory(args, pgs, rollout_manager, actor_cls=actor_cls)
+    bind_shared_actors(actor_model, registry_name=args_name, namespace=resolved_ns, use_ray=use_ray)
+    return actor_model, critic_model
+
+
+def generate_shared_rollout(
+    args: Any,
+    rollout_id: int,
+    data_source: Any,
+    evaluation: bool = False,
+) -> Any:
+    """Top-level ``--rollout-function-path`` entrypoint for upstream ``RolloutManager``.
+
+    Resolves the real shared actor handles across processes via ``args.kl0_actor_registry_name``,
+    generates in EP lockstep, backfills ``Sample``s preserving original group nesting, saves
+    immutable sample evidence under ``args.kl0_trace_dir``, and returns ``RolloutFnTrainOutput``
+    with scalar numeric metrics only.
+    """
+    if evaluation:
+        raise NotImplementedError("shared Megatron KL0 does not support evaluation rollouts")
+    validate_shared_ray_args(args, require_trace_dir=True)
+
+    registry_name = getattr(args, "kl0_actor_registry_name", None)
+    if not isinstance(registry_name, str) or not registry_name.strip():
+        raise RuntimeError(
+            "shared Megatron actors are not bound: set args.kl0_actor_registry_name and call "
+            "create_shared_training_models() / bind_shared_actors() before RolloutManager.generate()"
+        )
+    namespace = getattr(args, "kl0_actor_registry_namespace", DEFAULT_ACTOR_REGISTRY_NAMESPACE)
+    actors = resolve_shared_actors(registry_name, namespace=namespace)
+
+    continuous = bool(getattr(args, "kl0_continuous_batching", False))
+    slot_capacity = int(getattr(args, "kl0_slot_capacity", 16))
+    eos_ids = getattr(args, "kl0_eos_token_ids", ()) or ()
+    seed_base = int(getattr(args, "seed", 0) or 0)
+    tokenizer = getattr(args, "kl0_tokenizer", None)
+    reward_fn = getattr(args, "kl0_reward_fn", None)
+    trace_dir = Path(str(args.kl0_trace_dir))
+
+    rollout_fn = make_shared_rollout_fn(
+        actors,
+        continuous=continuous,
+        slot_capacity=slot_capacity,
+        eos_token_ids=eos_ids,
+        seed_base=seed_base,
+        tokenizer=tokenizer,
+        reward_fn=reward_fn,
+        trace_dir=trace_dir,
+    )
+    return rollout_fn(args, rollout_id, data_source, evaluation=False)
+
+
+def shared_rollout_postprocess(args: Any, rollout_id: int, rollout_data: Mapping[str, Any]) -> None:
+    """Top-level ``--rollout-data-postprocess-path`` hook for pre-update shared KL0 audits."""
+    version = getattr(args, "kl0_current_weight_version", None)
+    if version is None:
+        raise ValueError("missing args.kl0_current_weight_version for shared_rollout_postprocess")
+    audit_shared_rollout_data(
+        rollout_data,
+        rollout_id=int(rollout_id),
+        rank=int(getattr(args, "rank", 0) or 0),
+        weight_version=str(version),
+        strict=bool(getattr(args, "kl0_strict_audit", True)),
+        trace_dir=getattr(args, "kl0_trace_dir", None),
+    )
+
+
+__all__ = [
+    "DEFAULT_ACTOR_REGISTRY_NAMESPACE",
+    "SHARED_POSTPROCESS_HOOK_PATH",
+    "SHARED_ROLLOUT_FUNCTION_PATH",
+    "bind_shared_actors",
+    "create_shared_training_models",
+    "extract_actor_handles",
+    "generate_shared_rollout",
+    "resolve_shared_actors",
+    "shared_rollout_postprocess",
+    "unbind_shared_actors",
+    "validate_shared_ray_args",
+]

@@ -4,17 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import importlib.util
+import logging
 from pathlib import Path
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
 from ...backends.shared import CollectiveSyncError, SharedMegatronSession, coordinate_preflight
+from .evidence import load_batch, save_sample
 from .samples import (
     apply_trace_to_sample,
     extract_prompt_tokens,
     training_traces_from_rollout_data,
 )
 from .sync import RayActorCoordinator, plan_continuous_ep_shards, plan_fixed_ep_shards
+
+logger = logging.getLogger(__name__)
 
 
 class SharedAuditError(RuntimeError):
@@ -26,7 +31,7 @@ class FallbackRolloutFnTrainOutput:
     """Offline fallback matching ``slime.rollout.base_types.RolloutFnTrainOutput``."""
 
     samples: list[Any]
-    metrics: dict[str, Any] | None = None
+    metrics: dict[str, int | float] | None = None
 
 
 @dataclass(frozen=True)
@@ -49,13 +54,17 @@ class RolloutAuditReport:
         return self.bit_diffs == 0
 
 
-def _make_rollout_fn_output(samples: list[Any], metrics: dict[str, Any] | None = None) -> Any:
-    try:
+def _make_rollout_fn_output(samples: list[Any], metrics: dict[str, int | float] | None = None) -> Any:
+    """Construct upstream ``RolloutFnTrainOutput`` when ``slime`` is installed.
+
+    Never swallows real import/runtime failures from an installed ``slime`` package; falls back
+    only when ``slime`` is genuinely absent in a CPU-only test environment.
+    """
+    if importlib.util.find_spec("slime") is not None:
         from slime.rollout.base_types import RolloutFnTrainOutput
 
         return RolloutFnTrainOutput(samples=samples, metrics=metrics)
-    except Exception:
-        return FallbackRolloutFnTrainOutput(samples=samples, metrics=metrics)
+    return FallbackRolloutFnTrainOutput(samples=samples, metrics=metrics)
 
 
 def _trace_to_payload(trace: Trace) -> dict[str, Any]:
@@ -80,15 +89,12 @@ def _resolve_actor_rank_world(actor: Any) -> tuple[int, int, int]:
     rank = getattr(actor, "rank", None)
     local_rank = getattr(actor, "local_rank", None)
     world_size = getattr(actor, "world_size", None)
-    if rank is None or world_size is None:
-        try:
-            import torch.distributed as dist_mod
+    if (rank is None or world_size is None) and importlib.util.find_spec("torch") is not None:
+        import torch.distributed as dist_mod
 
-            if dist_mod.is_available() and dist_mod.is_initialized():
-                rank = dist_mod.get_rank() if rank is None else rank
-                world_size = dist_mod.get_world_size() if world_size is None else world_size
-        except Exception:
-            pass
+        if dist_mod.is_available() and dist_mod.is_initialized():
+            rank = dist_mod.get_rank() if rank is None else rank
+            world_size = dist_mod.get_world_size() if world_size is None else world_size
     args = getattr(actor, "args", None)
     if rank is None:
         rank = int(getattr(args, "rank", 0) or 0)
@@ -97,6 +103,37 @@ def _resolve_actor_rank_world(actor: Any) -> tuple[int, int, int]:
     if world_size is None:
         world_size = int(getattr(args, "world_size", 1) or 1)
     return int(rank), int(local_rank), int(world_size)
+
+
+def _reject_unsupported_actor_modes(args: Any) -> None:
+    if getattr(args, "offload_train", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --offload-train")
+    if getattr(args, "offload_rollout", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --offload-rollout")
+    if getattr(args, "release_train", False):
+        raise NotImplementedError("shared Megatron KL0 does not support --release-train")
+    if getattr(args, "eval_interval", None) is not None:
+        raise NotImplementedError("shared Megatron KL0 does not support --eval-interval")
+
+
+def _fixed_rank_seed(seed_base: int, rollout_id: int, rank: int, world_size: int, pad_to: int) -> int:
+    """Collision-free seed base for fixed-length rollout (safe for ``rollout_sequential`` ``seed_base + b``)."""
+    rank_stride = max(int(pad_to), 65_536)
+    rollout_stride = max(int(world_size) * rank_stride, 1_048_576)
+    return int(seed_base) + int(rollout_id) * rollout_stride + int(rank) * rank_stride
+
+
+def _flatten_preserving_groups(raw_samples: Sequence[Any]) -> tuple[list[Any], bool]:
+    """Return flat sample references without mutating the original group container."""
+    flat: list[Any] = []
+    grouped = False
+    for entry in raw_samples:
+        if isinstance(entry, list):
+            grouped = True
+            flat.extend(entry)
+        else:
+            flat.append(entry)
+    return flat, grouped
 
 
 def build_runtime_context_from_actor(
@@ -136,23 +173,18 @@ def build_runtime_context_from_actor(
         or f"/tmp/slime_kl0_actor_{rank}"
     )
 
+    slime_installed = importlib.util.find_spec("slime") is not None
     sm = sm_module
-    if sm is None:
-        try:
-            from slime.backends.megatron_utils import model as slime_model_mod
+    if sm is None and slime_installed:
+        from slime.backends.megatron_utils import model as slime_model_mod
 
-            sm = slime_model_mod
-        except Exception:
-            sm = None
+        sm = slime_model_mod
 
     iter_cls = data_iterator_cls
-    if iter_cls is None:
-        try:
-            from slime.backends.megatron_utils.data import DataIterator
+    if iter_cls is None and slime_installed:
+        from slime.backends.megatron_utils.data import DataIterator
 
-            iter_cls = DataIterator
-        except Exception:
-            iter_cls = None
+        iter_cls = DataIterator
 
     tok_fn = get_tokenizer_fn or (lambda: getattr(actor, "tokenizer", None))
 
@@ -184,10 +216,28 @@ def audit_shared_rollout_data(
     weight_version: str | int,
     strict: bool = True,
     backend: str = "shared_megatron",
+    trace_dir: str | Path | None = None,
 ) -> RolloutAuditReport:
-    """Compare original rollout logprobs against pre-update trainer logprobs in ``rollout_data``."""
+    """Compare original rollout logprobs against pre-update trainer logprobs in ``rollout_data``.
+
+    When ``trace_dir`` is configured, ALWAYS calls ``evidence.load_batch`` to restore and
+    cross-verify original rollout tokens, logprobs, request IDs, and policy versions against
+    immutable evidence on disk—even when ``rollout_data`` already carries ``weight_versions``.
+    When ``trace_dir`` is omitted (unit tests passing ``weight_versions`` directly), fails
+    closed if ``weight_versions`` is missing.
+    """
+    data = rollout_data
+    if trace_dir is not None:
+        if not str(trace_dir).strip():
+            raise ValueError("missing shared trace directory")
+        data = load_batch(trace_dir, int(rollout_id), data)
+    elif data.get("weight_versions") is None:
+        raise ValueError(
+            f"rank {rank} rollout_data missing weight_versions and kl0_trace_dir is not configured"
+        )
+
     pairs = training_traces_from_rollout_data(
-        rollout_data,
+        data,
         weight_version=weight_version,
         rank=rank,
         rollout_id=rollout_id,
@@ -231,11 +281,13 @@ def make_shared_rollout_postprocess_hook(
     strict: bool = True,
     rank_getter: Callable[[], int] | None = None,
     version_getter: Callable[[int, Mapping[str, Any]], str] | None = None,
+    trace_dir: str | Path | None = None,
 ) -> Callable[[Any, int, Mapping[str, Any]], None]:
     """Build a standard slime ``--rollout-data-postprocess-path`` hook for shared KL0 audits.
 
     Runs inside ``MegatronTrainRayActor.train_actor`` after ``compute_log_prob`` and before
-    ``train(...)`` mutates weights. Fails closed if the expected policy version is unavailable.
+    ``train(...)`` mutates weights. Fails closed if the expected policy version or evidence is
+    unavailable.
     """
 
     def postprocess(args: Any, rollout_id: int, rollout_data: Mapping[str, Any]) -> None:
@@ -247,12 +299,14 @@ def make_shared_rollout_postprocess_hook(
             if explicit is None:
                 raise ValueError("missing expected training weight_version for shared KL0 audit")
             version = str(explicit)
+        resolved_trace_dir = trace_dir if trace_dir is not None else getattr(args, "kl0_trace_dir", None)
         report = audit_shared_rollout_data(
             rollout_data,
             rollout_id=rollout_id,
             rank=rank,
             weight_version=version,
             strict=strict,
+            trace_dir=resolved_trace_dir,
         )
         if isinstance(sink, list):
             sink.append(report)
@@ -307,6 +361,8 @@ class SharedMegatronActorMixin:
         with_ref: bool = False,
         with_opd_teacher: bool = False,
     ) -> int | None:
+        if role == "actor" and not getattr(args, "debug_rollout_only", False):
+            _reject_unsupported_actor_modes(args)
         start_rollout_id = super().init(args, role, with_ref, with_opd_teacher)
         self._kl0_session = None
         self._kl0_audit_reports = []
@@ -324,6 +380,7 @@ class SharedMegatronActorMixin:
                     strict=self._kl0_strict_audit,
                     rank_getter=lambda: self._kl0_ctx.rank,
                     version_getter=lambda _rid, _data: str(self._kl0_session.weight_version),
+                    trace_dir=getattr(args, "kl0_trace_dir", None),
                 )
 
                 def _chained_postprocess(hook_args: Any, rollout_id: int, rollout_data: Any) -> None:
@@ -357,18 +414,20 @@ class SharedMegatronActorMixin:
     ) -> dict[str, Any]:
         """Generate responses on the actor's live Megatron model in lockstep across EP ranks.
 
-        Always runs collective pre-flight before entering GPU collectives and refuses to generate
-        after a training step until ``update_weights()`` has advanced ``weight_version``.
+        All local state/version checks are folded into ``sync_preflight=True`` so a single rank
+        never raises before entering the collective pre-flight barrier and deadlocking peers.
         """
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
         if session is None:
             raise RuntimeError("shared KL0 session is not initialized")
+
+        local_err: Exception | None = None
         if self._kl0_pending_version_bump:
-            raise CollectiveSyncError(
+            local_err = CollectiveSyncError(
                 f"actor rank {self._kl0_ctx.rank} completed training without advancing weight_version via update_weights()"
             )
-        if expected_weight_version is not None and session.weight_version != str(expected_weight_version):
-            raise CollectiveSyncError(
+        elif expected_weight_version is not None and session.weight_version != str(expected_weight_version):
+            local_err = CollectiveSyncError(
                 f"actor rank {self._kl0_ctx.rank} weight_version {session.weight_version!r} "
                 f"!= expected {expected_weight_version!r}"
             )
@@ -380,6 +439,7 @@ class SharedMegatronActorMixin:
                 slot_capacity=slot_capacity,
                 eos_token_ids=eos_token_ids,
                 sync_preflight=True,
+                preflight_error=local_err,
             )
             metrics_dict = (
                 {k: getattr(metrics, k) for k in getattr(metrics, "__dataclass_fields__", {})}
@@ -396,16 +456,17 @@ class SharedMegatronActorMixin:
                 "metrics": metrics_dict,
             }
 
-        if response_length is None:
-            raise ValueError("fixed-length shared rollout requires response_length")
+        if response_length is None and local_err is None:
+            local_err = ValueError("fixed-length shared rollout requires response_length")
         traces = session.generate(
             prompts,  # type: ignore[arg-type]
             weight_version=session.weight_version,
-            response_length=response_length,
+            response_length=response_length if response_length is not None else 0,
             seed=seed,
             pad_to=pad_to,
             dummy_prompt=dummy_prompt,
             sync_preflight=True,
+            preflight_error=local_err,
         )
         return {
             "rank": self._kl0_ctx.rank,
@@ -427,39 +488,40 @@ class SharedMegatronActorMixin:
             self._kl0_last_trained_rollout_id = int(rollout_id)
 
     def update_weights(self) -> str | None:
-        """Advance shared policy version after an in-place optimizer step without external refit."""
+        """Advance shared policy version after an in-place optimizer step without external refit.
+
+        Coordinates all EP ranks on ``(is_active, current_version, pending_version_bump)`` BEFORE
+        mutating any rank's bound version so partial rank failure never leaves versions skewed.
+        """
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
         if session is None or not getattr(self, "_kl0_shared_mode", False):
             return super().update_weights()
+
+        current_version = str(session.weight_version) if session.weight_version is not None else ""
+        pending_flag = 1 if self._kl0_pending_version_bump else 0
+        coordinate_preflight(
+            local_ok=session.is_active and bool(current_version),
+            weight_version=current_version,
+            response_length=1,
+            step_shape=1,
+            backend=self._kl0_config.rollout_backend,
+            mode="fixed",
+            extra_state=pending_flag,
+            collective_min_max=getattr(self, "_kl0_collective_min_max", None),
+        )
 
         if self._kl0_pending_version_bump:
             next_version = session.advance_weight_version()
             self._kl0_pending_version_bump = False
         else:
-            next_version = str(session.weight_version)
-
-        coordinate_preflight(
-            local_ok=session.is_active,
-            weight_version=next_version,
-            response_length=1,
-            step_shape=1,
-            backend=self._kl0_config.rollout_backend,
-            mode="fixed",
-            collective_min_max=getattr(self, "_kl0_collective_min_max", None),
-        )
+            next_version = current_version
         return next_version
 
     def sleep(self) -> None:
-        session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
-        if session is not None:
-            session.on_world_reset(destroy=False)
-        super().sleep()
+        raise NotImplementedError("shared Megatron KL0 does not support offload_train sleep()")
 
     def wake_up(self) -> None:
-        super().wake_up()
-        session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
-        if session is not None:
-            session.on_world_reset(destroy=False)
+        raise NotImplementedError("shared Megatron KL0 does not support offload_train wake_up()")
 
     def mark_kl0_tainted(self, reason: str) -> None:
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
@@ -512,6 +574,7 @@ def make_shared_rollout_fn(
     seed_base: int = 0,
     tokenizer: Any = None,
     reward_fn: Callable[[Any, Any], float] | None = None,
+    trace_dir: str | Path | None = None,
     remote_caller: Callable[
         [Sequence[Any], str, Sequence[tuple[Any, ...]], Sequence[Mapping[str, Any]]],
         list[Any],
@@ -519,10 +582,11 @@ def make_shared_rollout_fn(
     | None = None,
     taint_on_failure: bool = True,
 ) -> Callable[..., Any]:
-    """Build a standard slime ``--rollout-function-path`` generator backed by shared actors.
+    """Build a shared-actor rollout callable compatible with ``call_rollout_fn``.
 
-    Signature matches ``slime.rollout.base_types.call_rollout_fn``:
-    ``generate_rollout(args, rollout_id, data_source, evaluation=False) -> RolloutFnTrainOutput``.
+    For upstream slime's ``--rollout-function-path`` (which only imports top-level functions in
+    the separate ``RolloutManager`` process), use
+    ``slime_kl0.integrations.slime.entrypoint.generate_shared_rollout``.
     """
     coordinator = RayActorCoordinator(actors, remote_caller=remote_caller)
 
@@ -534,8 +598,8 @@ def make_shared_rollout_fn(
                 "mark_kl0_tainted",
                 per_rank_args=[(f"driver abort: {exc}",)] * coordinator.world_size,
             )
-        except Exception:
-            pass
+        except Exception as abort_exc:
+            logger.warning("Failed to taint shared KL0 actors after rollout failure: %s", abort_exc)
 
     def generate_rollout(
         args: Any,
@@ -543,18 +607,12 @@ def make_shared_rollout_fn(
         data_source: Any,
         evaluation: bool = False,
     ) -> Any:
-        batch_size = int(
-            getattr(args, "eval_batch_size", None)
-            if evaluation and getattr(args, "eval_batch_size", None) is not None
-            else getattr(args, "rollout_batch_size", 1)
-        )
-        raw_samples = data_source.get_samples(batch_size)
-        samples: list[Any] = []
-        for entry in raw_samples:
-            if isinstance(entry, list):
-                samples.extend(entry)
-            else:
-                samples.append(entry)
+        if evaluation:
+            raise NotImplementedError("shared Megatron KL0 does not support evaluation rollouts")
+
+        batch_size = int(getattr(args, "rollout_batch_size", 1))
+        raw_samples = list(data_source.get_samples(batch_size))
+        samples, _grouped = _flatten_preserving_groups(raw_samples)
         if not samples:
             raise ValueError("data_source returned no samples for shared rollout")
 
@@ -563,12 +621,22 @@ def make_shared_rollout_fn(
             if response_length is not None
             else int(getattr(args, "rollout_max_response_len", 16))
         )
-        request_ids = [
-            str(getattr(s, "index", None) if getattr(s, "index", None) is not None else f"r{rollout_id}-s{i}")
-            for i, s in enumerate(samples)
-        ]
+        resolved_trace_dir = trace_dir if trace_dir is not None else getattr(args, "kl0_trace_dir", None)
+        request_ids: list[str] = []
+        seen_indices: set[int] = set()
+        for i, sample in enumerate(samples):
+            idx = getattr(sample, "index", None)
+            if resolved_trace_dir is not None:
+                if type(idx) is not int or idx < 0:
+                    raise ValueError("shared trace evidence requires non-negative integer sample.index")
+                if idx in seen_indices:
+                    raise ValueError(f"duplicate sample.index {idx} in rollout {rollout_id}")
+                seen_indices.add(idx)
+                request_ids.append(f"r{int(rollout_id)}-idx{idx}")
+            else:
+                request_ids.append(f"r{int(rollout_id)}-idx{idx}" if idx is not None else f"r{int(rollout_id)}-s{i}")
         if len(set(request_ids)) != len(request_ids):
-            request_ids = [f"r{rollout_id}-s{i}-{rid}" for i, rid in enumerate(request_ids)]
+            request_ids = [f"r{int(rollout_id)}-s{i}-{rid}" for i, rid in enumerate(request_ids)]
 
         prompts = [extract_prompt_tokens(s, tokenizer=tokenizer) for s in samples]
 
@@ -614,7 +682,13 @@ def make_shared_rollout_fn(
                 dict(
                     rollout_id=int(rollout_id),
                     response_length=resp_len,
-                    seed=seed_base + int(rollout_id) * 1_048_576 + shard.rank * 4096,
+                    seed=_fixed_rank_seed(
+                        seed_base,
+                        int(rollout_id),
+                        shard.rank,
+                        coordinator.world_size,
+                        shard.pad_to,
+                    ),
                     continuous=False,
                     pad_to=shard.pad_to,
                     dummy_prompt=shard.dummy_prompt,
@@ -650,17 +724,19 @@ def make_shared_rollout_fn(
                 stop_reason=stop_reason,
                 backend="shared_megatron",
             )
+            if resolved_trace_dir is not None:
+                save_sample(resolved_trace_dir, int(rollout_id), sample)
             if reward_fn is not None:
                 sample.reward = reward_fn(args, sample)
 
-        metrics = {
-            "kl0/weight_version": weight_version,
-            "kl0/num_samples": len(samples),
-            "kl0/world_size": coordinator.world_size,
-            "kl0/continuous": continuous,
-            "kl0/model_ids": [p.get("model_id") for p in rank_payloads],
+        metrics: dict[str, int | float] = {
+            "kl0/num_samples": int(len(samples)),
+            "kl0/world_size": int(coordinator.world_size),
+            "kl0/continuous": 1 if continuous else 0,
         }
-        return _make_rollout_fn_output(samples=samples, metrics=metrics)
+        if weight_version.isdigit():
+            metrics["kl0/weight_version"] = int(weight_version)
+        return _make_rollout_fn_output(samples=raw_samples, metrics=metrics)
 
     return generate_rollout
 

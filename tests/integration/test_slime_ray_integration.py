@@ -222,12 +222,14 @@ def _fake_run_rollout(ctx, cfg, backend, prompts, resp_len, seed):
     return SimpleNamespace(seqs=seqs, sampler_logprobs=lps, rollout_ms=1.0, prefill_ms=0.4, decode_ms=0.6)
 
 
-def _fake_rollout_continuous(ctx, cfg, backend, requests, *, slot_capacity):
+def _fake_rollout_continuous(ctx, cfg, backend, requests, *, slot_capacity, per_request_rng=False):
+    if not per_request_rng:
+        raise AssertionError("shared continuous rollout must pass per_request_rng=True")
     model = ctx.model
     completed = []
     for req in requests:
         resp_len = min(req.max_new_tokens, 2)
-        resp = [200 + model.weight_step * 10 + step for step in range(resp_len)]
+        resp = [200 + model.weight_step * 10 + ((req.seed + step) % 7) for step in range(resp_len)]
         stop_reason = "eos" if resp_len < req.max_new_tokens else "max_tokens"
         completed.append(
             SimpleNamespace(
@@ -256,7 +258,8 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
 
         trace = Trace("req-7", "3", (10, 11, 20, 21), (-0.5, -0.25))
         apply_trace_to_sample(sample, trace, rollout_id=2, tokenizer=tok, stop_reason="eos")
-        self.assertEqual(sample.rollout_id, 2)
+        self.assertIsNone(sample.rollout_id)
+        self.assertEqual(sample.metadata["kl0_rollout_id"], 2)
         self.assertEqual(sample.status, _FakeSample.Status.COMPLETED)
         self.assertEqual(sample.response, "tok:[20, 21]")
         self.assertEqual(sample.metadata["kl0_weight_version"], "3")
@@ -291,7 +294,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
     def test_preflight_catches_fixed_padded_count_and_continuous_slot_capacity_mismatch(self):
         # Negative case 1: fixed rollout disagrees on padded batch size (rank 0 padded=2 vs rank 1 padded=1).
         def _fixed_mismatch_reducer(vec):
-            return [1, vec[1], vec[2], 1, vec[4], vec[5]], [1, vec[1], vec[2], 2, vec[4], vec[5]]
+            return [1, vec[1], vec[2], 1, vec[4], vec[5], vec[6]], [1, vec[1], vec[2], 2, vec[4], vec[5], vec[6]]
 
         with self.assertRaisesRegex(CollectiveSyncError, "padded batch size"):
             coordinate_preflight(
@@ -306,7 +309,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
 
         # Negative case 2: continuous rollout disagrees on slot_capacity (rank 0 cap=16 vs rank 1 cap=8).
         def _cont_mismatch_reducer(vec):
-            return [1, vec[1], 0, 8, vec[4], vec[5]], [1, vec[1], 0, 16, vec[4], vec[5]]
+            return [1, vec[1], 0, 8, vec[4], vec[5], vec[6]], [1, vec[1], 0, 16, vec[4], vec[5], vec[6]]
 
         with self.assertRaisesRegex(CollectiveSyncError, "slot_capacity"):
             coordinate_preflight(
@@ -328,7 +331,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
                 step_shape=2,
                 backend="piecewise_graph",
                 mode="fixed",
-                collective_min_max=lambda vec: ([0, 0, 0, 0, 0, 0], list(vec)),
+                collective_min_max=lambda vec: ([0, 0, 0, 0, 0, 0, 0], list(vec)),
             )
 
     @patch("slime_kl0.megatron.install_kl0")
@@ -346,7 +349,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
 
         # Fixed padded-count mismatch aborts BEFORE run_rollout is entered.
         def _mismatch_padded(vec):
-            return [1, vec[1], vec[2], 1, vec[4], vec[5]], [1, vec[1], vec[2], 3, vec[4], vec[5]]
+            return [1, vec[1], vec[2], 1, vec[4], vec[5], vec[6]], [1, vec[1], vec[2], 3, vec[4], vec[5], vec[6]]
 
         with SharedMegatronSession(ctx, KL0Config(), initial_weight_version="0", collective_min_max=_mismatch_padded) as sess:
             with self.assertRaisesRegex(CollectiveSyncError, "padded batch size"):
@@ -355,7 +358,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
 
         # Continuous slot_capacity mismatch aborts BEFORE rollout_continuous is entered.
         def _mismatch_cap(vec):
-            return [1, vec[1], 0, 4, vec[4], vec[5]], [1, vec[1], 0, 16, vec[4], vec[5]]
+            return [1, vec[1], 0, 4, vec[4], vec[5], vec[6]], [1, vec[1], 0, 16, vec[4], vec[5], vec[6]]
 
         with SharedMegatronSession(ctx, KL0Config(), initial_weight_version="0", collective_min_max=_mismatch_cap) as sess:
             with self.assertRaisesRegex(CollectiveSyncError, "slot_capacity"):
@@ -414,8 +417,7 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
         return actors, reports
 
     @patch("slime_kl0.megatron.rollout.backends.run_rollout", side_effect=_fake_run_rollout)
-    @patch("slime_kl0.megatron.rollout.continuous.reset_cpu_sync_group")
-    def test_two_round_standard_ray_loop_ep4_shared_instance(self, reset_sync_mock, run_rollout_mock):
+    def test_two_round_standard_ray_loop_ep4_shared_instance(self, run_rollout_mock):
         with TemporaryDirectory() as tmp:
             actors, install_reports = self._make_ep4_actors(Path(tmp))
             initial_model_ids = [id(a.model[0]) for a in actors]
@@ -439,14 +441,16 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             # --- Round 0: rollout -> pre-update audit + train -> update_weights ---
             out0 = generate_rollout(actors[0].args, rollout_id=0, data_source=data_source)
             self.assertEqual(len(out0.samples), 5)
-            self.assertEqual(out0.metrics["kl0/weight_version"], "0")
-            self.assertEqual(out0.metrics["kl0/model_ids"], initial_model_ids)
+            self.assertEqual(out0.metrics["kl0/weight_version"], 0)
+            self.assertTrue(all(type(v) in (int, float) for v in out0.metrics.values()))
+            self.assertEqual([a.get_kl0_state()["model_id"] for a in actors], initial_model_ids)
             # Every rank executed padded batch size 2 in lockstep (4 calls, each with 2 prompts).
             self.assertEqual(run_rollout_mock.call_count, 4)
             for call in run_rollout_mock.call_args_list:
                 self.assertEqual(len(call.args[3]), 2)
             for idx, sample in enumerate(out0.samples):
-                self.assertEqual(sample.rollout_id, 0)
+                self.assertIsNone(sample.rollout_id)
+                self.assertEqual(sample.metadata["kl0_rollout_id"], 0)
                 self.assertEqual(sample.weight_versions, ["0"])
                 self.assertEqual(sample.response_length, 3)
                 self.assertIsNotNone(sample.reward)
@@ -471,8 +475,9 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
 
             # --- Round 1: rollout on updated weights -> pre-update audit + train -> update_weights ---
             out1 = generate_rollout(actors[0].args, rollout_id=1, data_source=data_source)
-            self.assertEqual(out1.metrics["kl0/weight_version"], "1")
-            self.assertEqual(out1.metrics["kl0/model_ids"], initial_model_ids)
+            self.assertEqual(out1.metrics["kl0/weight_version"], 1)
+            self.assertTrue(all(type(v) in (int, float) for v in out1.metrics.values()))
+            self.assertEqual([a.get_kl0_state()["model_id"] for a in actors], initial_model_ids)
             # Updated weights produce strictly different tokens/logprobs than round 0.
             self.assertNotEqual(out0.samples[0].tokens, out1.samples[0].tokens)
             self.assertNotEqual(out0.samples[0].rollout_log_probs, out1.samples[0].rollout_log_probs)
@@ -491,10 +496,11 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             self.assertEqual(len(install_reports), 4)
             self.assertTrue(all(a.super_update_weights_calls == 0 for a in actors))
 
-            # sleep/wake_up resets Gloo CPU sync group; close_kl0 uninstalls idempotently.
-            actors[0].sleep()
-            actors[0].wake_up()
-            self.assertEqual(reset_sync_mock.call_count, 2)
+            # sleep/wake_up are explicitly unsupported in shared mode; close_kl0 uninstalls idempotently.
+            with self.assertRaises(NotImplementedError):
+                actors[0].sleep()
+            with self.assertRaises(NotImplementedError):
+                actors[0].wake_up()
             for actor in actors:
                 actor.close_kl0()
                 actor.close_kl0()

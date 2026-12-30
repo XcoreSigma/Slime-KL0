@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 import hashlib
+import importlib.util
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -63,12 +64,12 @@ def _validate_shared_context(ctx: RuntimeContext, config: KL0Config) -> None:
 
 def _default_collective_min_max(values: Sequence[int]) -> tuple[list[int], list[int]]:
     """Run MIN and MAX reductions across distributed ranks when torch.distributed is active."""
-    try:
-        import torch
-        import torch.distributed as dist_mod
-    except Exception:
+    if importlib.util.find_spec("torch") is None:
         vals = [int(v) for v in values]
         return list(vals), list(vals)
+
+    import torch
+    import torch.distributed as dist_mod
 
     if not dist_mod.is_available() or not dist_mod.is_initialized() or dist_mod.get_world_size() <= 1:
         vals = [int(v) for v in values]
@@ -89,15 +90,17 @@ def coordinate_preflight(
     step_shape: int,
     backend: str,
     mode: str = "fixed",
+    extra_state: int = 0,
     collective_min_max: Callable[[Sequence[int]], tuple[list[int], list[int]]] | None = None,
 ) -> None:
     """Verify all EP ranks are healthy and aligned before entering GPU collectives.
 
     Compares elementwise MIN and MAX of:
-    ``[ok, version_checksum, response_length, step_shape, backend_code, mode_code]``.
+    ``[ok, version_checksum, response_length, step_shape, backend_code, mode_code, extra_state]``.
     - In ``fixed`` mode, ``response_length`` is the decode length and ``step_shape`` is the
       actual padded local batch size executed on each rank.
     - In ``continuous`` mode, ``response_length`` is ``0`` and ``step_shape`` is ``slot_capacity``.
+    - ``extra_state`` lets callers coordinate additional rank-wide state (e.g. pending update flag).
     """
     reducer = collective_min_max or _default_collective_min_max
     vector = [
@@ -107,6 +110,7 @@ def coordinate_preflight(
         int(step_shape) if local_ok else 0,
         _BACKEND_CODES.get(backend, 0) if local_ok else 0,
         _MODE_CODES.get(mode, 0) if local_ok else 0,
+        int(extra_state) if local_ok else 0,
     ]
     mins, maxs = reducer(vector)
     if len(mins) != len(vector) or len(maxs) != len(vector):
@@ -124,6 +128,8 @@ def coordinate_preflight(
         raise CollectiveSyncError("EP ranks disagree on rollout backend before rollout")
     if mins[5] != maxs[5]:
         raise CollectiveSyncError("EP ranks disagree on rollout mode before rollout")
+    if mins[6] != maxs[6]:
+        raise CollectiveSyncError("EP ranks disagree on synchronization state")
 
 
 class SharedMegatronSession:
@@ -229,7 +235,7 @@ class SharedMegatronSession:
         self._taint_reason = reason
 
     def on_world_reset(self, *, destroy: bool = False) -> None:
-        """Drop cached Gloo CPU sync handles when slime tears down/reloads WORLD."""
+        """Drop cached Gloo CPU sync handles when WORLD is torn down or reloaded."""
         from slime_kl0.megatron.rollout.continuous import reset_cpu_sync_group
 
         reset_cpu_sync_group(destroy=destroy)
@@ -281,59 +287,66 @@ class SharedMegatronSession:
         pad_to: int | None = None,
         dummy_prompt: Sequence[int] | None = None,
         sync_preflight: bool = False,
+        preflight_error: Exception | None = None,
     ) -> list[Trace]:
         """Run fixed-length shared Megatron rollout.
 
-        When ``pad_to`` exceeds ``len(prompts)``, pads the local rank batch with explicit dummy
-        prompts so all EP ranks execute the same number of collective steps, then discards dummy
-        outputs before returning real ``Trace`` records.
+        When ``sync_preflight=True``, any local validation or ``preflight_error`` is folded
+        into ``coordinate_preflight`` so every EP rank participates in the collective check
+        before raising, avoiding single-rank collective deadlocks.
         """
         from slime_kl0.megatron.rollout.backends import run_rollout
 
-        local_error: Exception | None = None
+        local_error: Exception | None = preflight_error
         version = ""
         items: list[tuple[str, tuple[int, ...]]] = []
         padded_prompts: list[tuple[int, ...]] = []
-        try:
-            self._ensure_active()
-            version = self._resolve_generation_version(weight_version)
-            if type(response_length) is not int or response_length < 1:
-                raise ValueError("expected prompts and a positive response length")
-            if pad_to is not None:
-                if type(pad_to) is not int or pad_to < 1:
-                    raise ValueError("pad_to must be a positive integer")
-                if len(prompts) > pad_to:
-                    raise ValueError("local prompt count exceeds pad_to")
-                if prompts:
-                    items = _validate_prompts_mapping(prompts)
-            else:
-                items = _validate_prompts_mapping(prompts)
-
-            target_count = len(items) if pad_to is None else pad_to
-            padded_prompts = [p for _, p in items]
-            if len(padded_prompts) < target_count:
-                if dummy_prompt is None:
-                    if not items:
-                        raise ValueError("dummy_prompt is required when an EP rank has zero local prompts")
-                    pad_tokens = items[0][1]
+        if local_error is None:
+            try:
+                self._ensure_active()
+                version = self._resolve_generation_version(weight_version)
+                if type(response_length) is not int or response_length < 1:
+                    raise ValueError("expected prompts and a positive response length")
+                if pad_to is not None:
+                    if type(pad_to) is not int or pad_to < 1:
+                        raise ValueError("pad_to must be a positive integer")
+                    if len(prompts) > pad_to:
+                        raise ValueError("local prompt count exceeds pad_to")
+                    if prompts:
+                        items = _validate_prompts_mapping(prompts)
                 else:
-                    pad_tokens = tuple(dummy_prompt)
-                    if not pad_tokens or any(type(t) is not int or t < 0 for t in pad_tokens):
-                        raise ValueError("invalid dummy_prompt")
-                padded_prompts.extend([pad_tokens] * (target_count - len(padded_prompts)))
-        except Exception as exc:
-            local_error = exc
+                    items = _validate_prompts_mapping(prompts)
+
+                target_count = len(items) if pad_to is None else pad_to
+                padded_prompts = [p for _, p in items]
+                if len(padded_prompts) < target_count:
+                    if dummy_prompt is None:
+                        if not items:
+                            raise ValueError("dummy_prompt is required when an EP rank has zero local prompts")
+                        pad_tokens = items[0][1]
+                    else:
+                        pad_tokens = tuple(dummy_prompt)
+                        if not pad_tokens or any(type(t) is not int or t < 0 for t in pad_tokens):
+                            raise ValueError("invalid dummy_prompt")
+                    padded_prompts.extend([pad_tokens] * (target_count - len(padded_prompts)))
+            except Exception as exc:
+                local_error = exc
 
         if sync_preflight:
-            coordinate_preflight(
-                local_ok=local_error is None,
-                weight_version=version if local_error is None else "",
-                response_length=response_length if local_error is None else 0,
-                step_shape=len(padded_prompts) if local_error is None else 0,
-                backend=self.config.rollout_backend,
-                mode="fixed",
-                collective_min_max=self._collective_min_max,
-            )
+            try:
+                coordinate_preflight(
+                    local_ok=local_error is None,
+                    weight_version=version if local_error is None else "",
+                    response_length=response_length if local_error is None else 0,
+                    step_shape=len(padded_prompts) if local_error is None else 0,
+                    backend=self.config.rollout_backend,
+                    mode="fixed",
+                    collective_min_max=self._collective_min_max,
+                )
+            except CollectiveSyncError as sync_exc:
+                if local_error is not None:
+                    raise CollectiveSyncError(str(local_error)) from local_error
+                raise sync_exc
         if local_error is not None:
             raise local_error
 
@@ -383,48 +396,54 @@ class SharedMegatronSession:
         slot_capacity: int,
         eos_token_ids: Sequence[int] | set[int] | frozenset[int] = (),
         sync_preflight: bool = False,
+        preflight_error: Exception | None = None,
     ) -> tuple[list[Trace], list[str], Any]:
         """Run slot-based continuous-batching rollout on the shared Megatron model.
 
-        ``requests`` is a sequence of ``(request_id, prompt_tokens, max_new_tokens, seed)``.
-        An EP rank may pass an empty ``requests`` sequence and still participate in lockstep
-        idle rounds inside ``rollout_continuous``.
+        Passes ``per_request_rng=True`` to ``rollout_continuous`` so every request's seed is
+        honored deterministically regardless of rank or slot assignment.
         """
         from slime_kl0.megatron.rollout.continuous import RolloutRequest, rollout_continuous
 
-        local_error: Exception | None = None
+        local_error: Exception | None = preflight_error
         version = ""
         parsed: list[tuple[str, tuple[int, ...], int, int]] = []
         eos_set = frozenset(int(tok) for tok in eos_token_ids)
-        try:
-            self._ensure_active()
-            version = self._resolve_generation_version(weight_version)
-            if type(slot_capacity) is not int or slot_capacity < 1:
-                raise ValueError("slot_capacity must be a positive integer")
-            for req_id, prompt, max_new, req_seed in requests:
-                if not isinstance(req_id, str) or not req_id.strip():
-                    raise ValueError("each request needs a non-empty string request_id")
-                ptoks = tuple(prompt)
-                if not ptoks or any(type(t) is not int or t < 0 for t in ptoks):
-                    raise ValueError("invalid prompt token")
-                if type(max_new) is not int or max_new < 1:
-                    raise ValueError("max_new_tokens must be a positive integer")
-                if type(req_seed) is not int:
-                    raise ValueError("seed must be an integer")
-                parsed.append((req_id, ptoks, max_new, req_seed))
-        except Exception as exc:
-            local_error = exc
+        if local_error is None:
+            try:
+                self._ensure_active()
+                version = self._resolve_generation_version(weight_version)
+                if type(slot_capacity) is not int or slot_capacity < 1:
+                    raise ValueError("slot_capacity must be a positive integer")
+                for req_id, prompt, max_new, req_seed in requests:
+                    if not isinstance(req_id, str) or not req_id.strip():
+                        raise ValueError("each request needs a non-empty string request_id")
+                    ptoks = tuple(prompt)
+                    if not ptoks or any(type(t) is not int or t < 0 for t in ptoks):
+                        raise ValueError("invalid prompt token")
+                    if type(max_new) is not int or max_new < 1:
+                        raise ValueError("max_new_tokens must be a positive integer")
+                    if type(req_seed) is not int:
+                        raise ValueError("seed must be an integer")
+                    parsed.append((req_id, ptoks, max_new, req_seed))
+            except Exception as exc:
+                local_error = exc
 
         if sync_preflight:
-            coordinate_preflight(
-                local_ok=local_error is None,
-                weight_version=version if local_error is None else "",
-                response_length=0,
-                step_shape=slot_capacity if local_error is None else 0,
-                backend=self.config.rollout_backend,
-                mode="continuous",
-                collective_min_max=self._collective_min_max,
-            )
+            try:
+                coordinate_preflight(
+                    local_ok=local_error is None,
+                    weight_version=version if local_error is None else "",
+                    response_length=0,
+                    step_shape=slot_capacity if local_error is None else 0,
+                    backend=self.config.rollout_backend,
+                    mode="continuous",
+                    collective_min_max=self._collective_min_max,
+                )
+            except CollectiveSyncError as sync_exc:
+                if local_error is not None:
+                    raise CollectiveSyncError(str(local_error)) from local_error
+                raise sync_exc
         if local_error is not None:
             raise local_error
 
@@ -447,6 +466,7 @@ class SharedMegatronSession:
                 self.config.rollout_backend,
                 rollout_reqs,
                 slot_capacity=slot_capacity,
+                per_request_rng=True,
             )
         except Exception as exc:
             if sync_preflight:
