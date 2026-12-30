@@ -1,6 +1,7 @@
 """Adapters for slime batch packing, forward invocation, and loss/logprob modules."""
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 DEFAULT_BATCH_KEYS = (
@@ -22,6 +23,13 @@ def get_slime_loss_module():
     from slime.backends.megatron_utils import loss as loss_module
 
     return loss_module
+
+
+def rebind_actor_logprob(previous, replacement):
+    """Match the direct import used by MegatronTrainRayActor.compute_log_prob."""
+    actor = sys.modules.get("slime.backends.megatron_utils.actor")
+    if actor is not None and getattr(actor, "get_log_probs_and_entropy", None) is previous:
+        actor.get_log_probs_and_entropy = replacement
 
 
 def get_slime_ppo_utils():

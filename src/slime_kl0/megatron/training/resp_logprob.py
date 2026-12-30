@@ -17,11 +17,12 @@ import torch.distributed as dist
 
 from slime_kl0.megatron.config import parse_bool_env
 from slime_kl0.megatron.integrations.megatron import get_cp_world_size, get_tp_group
-from slime_kl0.megatron.integrations.slime import get_slime_loss_module, get_slime_ppo_utils
+from slime_kl0.megatron.integrations.slime import get_slime_loss_module, get_slime_ppo_utils, rebind_actor_logprob
 from slime_kl0.megatron.training import sparse_output
 
 _ORIG_ALL_REDUCE = None
 _ORIG_GET_LOG_PROBS = None
+_INSTALLED_LOG_PROBS = None
 
 
 def _fast_maybe_all_reduce(tensor: torch.Tensor, op: dist.ReduceOp, process_group) -> None:
@@ -84,7 +85,7 @@ def install_all_reduce_skip():
 
 def install(*, use_triton: bool | None = None):
     """Install response-only logprob computation and TP=1 all_reduce skip."""
-    global _ORIG_GET_LOG_PROBS
+    global _ORIG_GET_LOG_PROBS, _INSTALLED_LOG_PROBS
     loss_module = get_slime_loss_module()
     ppo_utils = get_slime_ppo_utils()
 
@@ -178,17 +179,22 @@ def install(*, use_triton: bool | None = None):
             res["entropy"] = entropy_list
         return torch.empty((0,), device=logits_2d.device), res
 
+    rebind_actor_logprob(loss_module.get_log_probs_and_entropy, response_only)
     loss_module.get_log_probs_and_entropy = response_only
+    _INSTALLED_LOG_PROBS = response_only
     return orig
 
 
 def uninstall() -> bool:
     """Restore ``loss_module.get_log_probs_and_entropy`` and ``ppo_utils._maybe_all_reduce``."""
-    global _ORIG_GET_LOG_PROBS, _ORIG_ALL_REDUCE
+    global _ORIG_GET_LOG_PROBS, _ORIG_ALL_REDUCE, _INSTALLED_LOG_PROBS
     restored = False
     if _ORIG_GET_LOG_PROBS is not None:
         loss_module = get_slime_loss_module()
-        loss_module.get_log_probs_and_entropy = _ORIG_GET_LOG_PROBS
+        rebind_actor_logprob(_INSTALLED_LOG_PROBS, _ORIG_GET_LOG_PROBS)
+        if loss_module.get_log_probs_and_entropy is _INSTALLED_LOG_PROBS:
+            loss_module.get_log_probs_and_entropy = _ORIG_GET_LOG_PROBS
+        _INSTALLED_LOG_PROBS = None
         _ORIG_GET_LOG_PROBS = None
         restored = True
     if _ORIG_ALL_REDUCE is not None:

@@ -1038,6 +1038,27 @@ class TestInstallLifecycleAndRollback(unittest.TestCase):
                         setattr(kernels_pkg, "det_logprob", orig_det_attr)
                 self.assertIs(slime_ppo._maybe_all_reduce, orig_all_reduce)
                 self.assertIs(slime_loss.get_log_probs_and_entropy, orig_get_lp)
+
+                # Both early and lazy actor imports must use the response-only path
+                # while the sparse output layer is active. Leave unrelated hooks alone.
+                name = "slime.backends.megatron_utils.actor"
+                for order in ("early", "late", "custom"):
+                    actor = types.ModuleType(name)
+                    custom = object()
+                    actor.get_log_probs_and_entropy = custom if order == "custom" else orig_get_lp
+                    with self.subTest(order=order), patch.dict(sys.modules, {name: actor}):
+                        if order == "late":
+                            del sys.modules[name]
+                        rlp_mod.install(use_triton=False)
+                        active = slime_loss.get_log_probs_and_entropy
+                        if order == "late":
+                            actor.get_log_probs_and_entropy = active
+                            sys.modules[name] = actor
+                        self.assertIsNot(active, orig_get_lp)
+                        self.assertIs(actor.get_log_probs_and_entropy, custom if order == "custom" else active)
+                        self.assertTrue(rlp_mod.uninstall())
+                        self.assertIs(actor.get_log_probs_and_entropy, custom if order == "custom" else orig_get_lp)
+                        self.assertIs(slime_loss.get_log_probs_and_entropy, orig_get_lp)
         finally:
             for name, prev in (
                 ("slime_kl0.megatron.training.sparse_output", saved_so),
