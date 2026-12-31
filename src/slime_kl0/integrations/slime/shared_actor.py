@@ -377,9 +377,17 @@ class SharedMegatronActorMixin:
 
     def _build_kl0_config(self, args: Any) -> Any:
         cfg = getattr(args, "kl0_config", None)
-        if cfg is not None:
-            return cfg
-        return load_megatron_kl0().KL0Config.from_env()
+        if cfg is None:
+            cfg = load_megatron_kl0().KL0Config.from_env()
+        for field_name in ("moe_dispatcher", "moe_expert_gemm"):
+            expected = getattr(args, "kl0_" + field_name, None)
+            actual = getattr(cfg, field_name, None)
+            if expected is not None and actual != expected:
+                raise ValueError(
+                    f"Shared actor {field_name}={actual!r} disagrees with driver {expected!r}. "
+                    "Propagate megatron_actor_runtime_env() to every training actor."
+                )
+        return cfg
 
     def _build_kl0_runtime_context(self) -> Any:
         return build_runtime_context_from_actor(self)

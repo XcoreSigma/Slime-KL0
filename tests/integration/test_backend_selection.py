@@ -20,6 +20,7 @@ from slime_kl0.integrations.slime.entrypoint import (
     validate_shared_ray_args,
 )
 from slime_kl0.integrations.slime.options import backend_policy
+from slime_kl0.integrations.slime.shared_actor import SharedMegatronActorMixin
 
 
 def arguments(*argv):
@@ -34,6 +35,26 @@ def arguments(*argv):
 
 
 class BackendSelectionTests(unittest.TestCase):
+    def test_driver_selection_survives_manager_env_and_rejects_actor_drift(self):
+        args = arguments("--kl0-backend", "megatron")
+        args.moe_token_dispatcher_type = "alltoall"
+        with patch.dict(os.environ, {"KL0_PRESET": "compat"}, clear=True):
+            configure_kl0(args)
+        with patch.dict(os.environ, {}, clear=True):
+            validate_shared_ray_args(args)
+            actor = SharedMegatronActorMixin()
+            module = "slime_kl0.integrations.slime.shared_actor.load_megatron_kl0"
+            with patch(module) as load:
+                cfg = SimpleNamespace(moe_dispatcher="alltoall", moe_expert_gemm="te")
+                load.return_value.KL0Config.from_env.return_value = cfg
+                self.assertIs(actor._build_kl0_config(args), cfg)
+                cfg.moe_expert_gemm = "deepgemm"
+                with self.assertRaisesRegex(ValueError, "moe_expert_gemm"):
+                    actor._build_kl0_config(args)
+                cfg.moe_dispatcher = "deepep"
+                with self.assertRaisesRegex(ValueError, "moe_dispatcher"):
+                    actor._build_kl0_config(args)
+
     def test_names_modes_and_availability(self):
         self.assertEqual(
             {b.value: b.mode.value for b in Backend}, {"megatron": "single", "sglang": "dual", "vllm": "dual"}

@@ -198,6 +198,14 @@ def _resolve_shared_moe_config(
     *,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, str]:
+    # RolloutManager may run outside the training actors' runtime_env.
+    # Once configured by the driver, validate its serialized choice there.
+    bound_disp = getattr(args, "kl0_moe_dispatcher", None)
+    bound_gemm = getattr(args, "kl0_moe_expert_gemm", None)
+    if bound_disp is not None or bound_gemm is not None:
+        if bound_disp not in VALID_MOE_DISPATCHERS or bound_gemm not in VALID_MOE_EXPERT_GEMMS:
+            raise ValueError(f"Invalid driver MoE backends: {(bound_disp, bound_gemm)!r}")
+        return bound_disp, bound_gemm
     cfg = getattr(args, "kl0_config", None)
     if cfg is not None:
         disp = str(getattr(cfg, "moe_dispatcher", "") or "").strip().lower()
