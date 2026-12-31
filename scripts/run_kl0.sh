@@ -60,6 +60,8 @@ export NO_BF16_RED=${NO_BF16_RED:-1}
 export TRAIN_PAD=${TRAIN_PAD:-floor}
 export MOE_PAD=${MOE_PAD:-active}
 export EXPERT_ROWS=${EXPERT_ROWS:-2048}
+export MOE_DISPATCHER=${MOE_DISPATCHER:-alltoall}
+export MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM:-te}
 export RESP_ONLY_LP=${RESP_ONLY_LP:-1}
 export LP_CHUNK=${LP_CHUNK:-1}
 export TILE=${TILE:-128}
@@ -68,6 +70,30 @@ export REUSE_BOUNDS=${REUSE_BOUNDS:-1}
 export STEPS=${STEPS:-4}
 export N=${N:-16}
 export AUDIT=${AUDIT:-1}
+
+MOE_DISPATCHER_NORM=$(printf '%s' "$MOE_DISPATCHER" | tr '[:upper:]' '[:lower:]')
+MOE_EXPERT_GEMM_NORM=$(printf '%s' "$MOE_EXPERT_GEMM" | tr '[:upper:]' '[:lower:]')
+case "$MOE_DISPATCHER_NORM" in
+  alltoall)
+    MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type alltoall)
+    ;;
+  deepep)
+    MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep)
+    ;;
+  *)
+    echo "Unsupported MOE_DISPATCHER: $MOE_DISPATCHER (expected alltoall or deepep)" >&2
+    exit 1
+    ;;
+esac
+case "$MOE_EXPERT_GEMM_NORM" in
+  te|deepgemm) ;;
+  *)
+    echo "Unsupported MOE_EXPERT_GEMM: $MOE_EXPERT_GEMM (expected te or deepgemm)" >&2
+    exit 1
+    ;;
+esac
+export MOE_DISPATCHER="$MOE_DISPATCHER_NORM"
+export MOE_EXPERT_GEMM="$MOE_EXPERT_GEMM_NORM"
 
 torchrun \
   --nnodes="$NNODES" \
@@ -83,7 +109,7 @@ torchrun \
   --num-steps-per-rollout 1 --global-batch-size "$GLOBAL_BATCH_SIZE" --micro-batch-size 1 \
   --pg-loss-type reinforce --advantage-estimator grpo --calculate-per-token-loss \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
-  --expert-model-parallel-size "$EP_SIZE" --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall \
+  --expert-model-parallel-size "$EP_SIZE" --expert-tensor-parallel-size 1 "${MOE_DISPATCHER_ARGS[@]}" \
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
   --seq-length 8192 --max-position-embeddings 8192 --log-probs-chunk-size "$LP_CHUNK" \
   --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \

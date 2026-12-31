@@ -50,11 +50,37 @@ export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 # and PIECEWISE_GRAPH=0 (-> batched_eager) resolve automatically inside Python.
 export KL0_PRESET=${KL0_PRESET:-default}
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
+export MOE_DISPATCHER=${MOE_DISPATCHER:-alltoall}
+export MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM:-te}
 export CASES=${CASES:-16:4,512:4,512:64}
 export REPEATS=${REPEATS:-1}
 export CHECK_KL0=${CHECK_KL0:-1}
 export STRICT_KL0=${STRICT_KL0:-1}
 export MEM_FRACTION=${MEM_FRACTION:-0.80}
+
+MOE_DISPATCHER_NORM=$(printf '%s' "$MOE_DISPATCHER" | tr '[:upper:]' '[:lower:]')
+MOE_EXPERT_GEMM_NORM=$(printf '%s' "$MOE_EXPERT_GEMM" | tr '[:upper:]' '[:lower:]')
+case "$MOE_DISPATCHER_NORM" in
+  alltoall)
+    MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type alltoall)
+    ;;
+  deepep)
+    MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep)
+    ;;
+  *)
+    echo "Unsupported MOE_DISPATCHER: $MOE_DISPATCHER (expected alltoall or deepep)" >&2
+    exit 1
+    ;;
+esac
+case "$MOE_EXPERT_GEMM_NORM" in
+  te|deepgemm) ;;
+  *)
+    echo "Unsupported MOE_EXPERT_GEMM: $MOE_EXPERT_GEMM (expected te or deepgemm)" >&2
+    exit 1
+    ;;
+esac
+export MOE_DISPATCHER="$MOE_DISPATCHER_NORM"
+export MOE_EXPERT_GEMM="$MOE_EXPERT_GEMM_NORM"
 
 EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
 if [[ "$EFFECTIVE_BACKEND" == "native_train" ]]; then
@@ -93,7 +119,7 @@ torchrun \
   --num-steps-per-rollout 1 --global-batch-size "$GLOBAL_BATCH_SIZE" --micro-batch-size 1 \
   --pg-loss-type reinforce --advantage-estimator grpo --calculate-per-token-loss \
   --tensor-model-parallel-size 1 --pipeline-model-parallel-size 1 --context-parallel-size 1 \
-  --expert-model-parallel-size "$EP_SIZE" --expert-tensor-parallel-size 1 --moe-token-dispatcher-type alltoall \
+  --expert-model-parallel-size "$EP_SIZE" --expert-tensor-parallel-size 1 "${MOE_DISPATCHER_ARGS[@]}" \
   --recompute-granularity full --recompute-method uniform --recompute-num-layers 1 \
   --seq-length 8192 --max-position-embeddings 8192 --log-probs-chunk-size "$LP_CHUNK" \
   --optimizer adam --lr 1e-6 --lr-decay-style constant --weight-decay 0.1 --adam-beta1 0.9 --adam-beta2 0.98 \

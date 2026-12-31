@@ -218,6 +218,31 @@ class TestRepoIntegrity(unittest.TestCase):
             self.assertIn("--num-layers 8", parsed_kl0["ARGS"])
             self.assertIn("--moe-layer-freq [0]*3+[1]*5", parsed_kl0["ARGS"])
             self.assertIn("--expert-model-parallel-size 8", parsed_kl0["ARGS"])
+            self.assertIn("--moe-token-dispatcher-type alltoall", parsed_kl0["ARGS"])
+
+            # Verify independent DeepEP + DeepGEMM toggles and invalid value rejection.
+            env_deepep = dict(
+                base_env,
+                MEGATRON_KL0_ROOT=str(fake_engine_root),
+                RUN_DIR=str(td_path / "e2e_deepep"),
+                MOE_DISPATCHER="deepep",
+                MOE_EXPERT_GEMM="deepgemm",
+            )
+            out_deepep = subprocess.check_output(["bash", str(script)], env=env_deepep, text=True)
+            parsed_deepep = dict(line.split("=", 1) for line in out_deepep.splitlines() if "=" in line)
+            self.assertIn(
+                "--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep",
+                parsed_deepep["ARGS"],
+            )
+
+            bad_disp = subprocess.run(
+                ["bash", str(script)],
+                env=dict(base_env, MEGATRON_KL0_ROOT=str(fake_engine_root), RUN_DIR=str(td_path / "bad_disp"), MOE_DISPATCHER="hybridep"),
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(bad_disp.returncode, 0)
+            self.assertIn("Unsupported MOE_DISPATCHER", bad_disp.stderr)
 
 
 if __name__ == "__main__":
