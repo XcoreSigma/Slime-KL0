@@ -172,6 +172,26 @@ prompts (loaded inside the rollout process via
 accepting `(args, sample)` (loaded via `slime.utils.misc.load_function`).
 For chat-message datasets such as DAPO (`list[dict]` messages), pass
 `--apply-chat-template` or convert prompts to plain text.
+
+### MoE dispatcher flags, actor environment, and backend evidence
+
+For `--kl0-backend megatron`, the default preset (`KL0_PRESET=default`) uses
+regular DeepEP (`MOE_DISPATCHER=deepep`) and DeepGEMM BF16 contiguous expert
+forward (`MOE_EXPERT_GEMM=deepgemm`, TE backward), while `KL0_PRESET=compat`
+defaults to `alltoall` + `te`. Pass the pre-construction Megatron CLI flags
+from `megatron_dispatcher_cli_args()` before building the model and pass
+`megatron_actor_runtime_env()` to Ray actor runtime environments so all actors
+share the exact `KL0_PRESET`, `MOE_DISPATCHER`, `MOE_EXPERT_GEMM`, and optional
+`DG_JIT_CACHE_DIR` / `MEGATRON_KL0_DEEPGEMM_CACHE_MODE` settings.
+`configure_kl0(args)` and `validate_shared_ray_args(args)` check that Megatron
+dispatcher args match the requested `MOE_DISPATCHER` before model creation and
+fail closed with actionable switches (`MOE_DISPATCHER=alltoall`,
+`MOE_EXPERT_GEMM=te`, or `KL0_PRESET=compat`) if dependencies or build
+capabilities are missing. Each shared actor reports active backend verification
+and JIT cache info via `actor.get_kl0_state()["moe_backend"]`. These checks
+apply only to homogeneous `--kl0-backend megatron` runs and do not alter
+heterogeneous `--kl0-backend sglang` audits.
+
 The shared training factory binds the actor group and installs the
 pre-update audit. Leave
 `rollout_data_postprocess_path` unset for this built-in audit. Keep slime's

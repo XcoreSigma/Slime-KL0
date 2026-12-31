@@ -124,6 +124,8 @@ class TestRepoIntegrity(unittest.TestCase):
                 "echo ROLLOUT_BACKEND=${ROLLOUT_BACKEND-<UNSET>}\n"
                 "echo CASES=${CASES-<UNSET>}\n"
                 "echo KL0_PRESET=${KL0_PRESET-<UNSET>}\n"
+                "echo MOE_DISPATCHER=${MOE_DISPATCHER-<UNSET>}\n"
+                "echo MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM-<UNSET>}\n"
                 "echo DET_MODE=${DET_MODE-<UNSET>}\n"
                 "echo LP_CHUNK=${LP_CHUNK-<UNSET>}\n"
                 "echo NVTE=${NVTE_ALLOW_NONDETERMINISTIC_ALGO-<UNSET>}\n"
@@ -150,7 +152,7 @@ class TestRepoIntegrity(unittest.TestCase):
             self.assertNotEqual(res_missing.returncode, 0)
             self.assertIn("0.2.0", res_missing.stderr)
 
-            # With a 0.2.0 megatron_kl0 source root, env resolution succeeds and targets megatron_kl0.bench.e2e.
+            # With a pre-MoE 0.2.0 stub, compat (alltoall+te) succeeds, while default deepep+deepgemm fails closed!
             fake_engine_root = td_path / "megatron_kl0_stub"
             stub_pkg = fake_engine_root / "src" / "megatron_kl0"
             stub_pkg.mkdir(parents=True)
@@ -178,10 +180,31 @@ class TestRepoIntegrity(unittest.TestCase):
             parsed = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
             self.assertEqual(parsed["DET_MODE"], "1")
             self.assertEqual(parsed["LP_CHUNK"], "1")
+            self.assertEqual(parsed["MOE_DISPATCHER"], "alltoall")
+            self.assertEqual(parsed["MOE_EXPERT_GEMM"], "te")
             self.assertIn("-m megatron_kl0.bench.e2e", parsed["ARGS"])
+            self.assertIn("--moe-token-dispatcher-type alltoall", parsed["ARGS"])
             self.assertIn("--deterministic-mode", parsed["ARGS"])
 
-            # Verify parameterized 8L/16L model args and 2-node 16-GPU launch wiring.
+            # Default deepep+deepgemm fails closed on pre-MoE 0.2.0 stub.
+            legacy_pre_moe = subprocess.run(
+                ["bash", str(script)],
+                env=dict(base_env, MEGATRON_KL0_ROOT=str(fake_engine_root), RUN_DIR=str(td_path / "legacy_pre_moe")),
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(legacy_pre_moe.returncode, 0)
+            self.assertIn("VALID_MOE_DISPATCHERS", legacy_pre_moe.stderr)
+
+            # Adding VALID_MOE_* alone (old 0.2.0 build with alltoall+te defaults) still rejects default launch,
+            # while full capability stub with DEFAULT_MOE_* enables default deepep+deepgemm.
+            with (stub_pkg / "__init__.py").open("a") as module:
+                module.write('VALID_MOE_DISPATCHERS = ("alltoall", "deepep")\n')
+                module.write('VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")\n')
+                module.write('DEFAULT_MOE_DISPATCHER = "deepep"\n')
+                module.write('DEFAULT_MOE_EXPERT_GEMM = "deepgemm"\n')
+
+            # Verify parameterized 8L/16L model args, default deepep+deepgemm, and 2-node 16-GPU launch wiring.
             env_16gpu = dict(
                 base_env,
                 MEGATRON_KL0_ROOT=str(fake_engine_root),
@@ -196,6 +219,8 @@ class TestRepoIntegrity(unittest.TestCase):
             out_16 = subprocess.check_output(["bash", str(script)], env=env_16gpu, text=True)
             parsed_16 = dict(line.split("=", 1) for line in out_16.splitlines() if "=" in line)
             self.assertEqual(parsed_16["CASES"], "16:16,512:16,512:64")
+            self.assertEqual(parsed_16["MOE_DISPATCHER"], "deepep")
+            self.assertEqual(parsed_16["MOE_EXPERT_GEMM"], "deepgemm")
             self.assertIn("--nnodes=2", parsed_16["ARGS"])
             self.assertIn("--node-rank=1", parsed_16["ARGS"])
             self.assertIn("--nproc-per-node=8", parsed_16["ARGS"])
@@ -204,6 +229,10 @@ class TestRepoIntegrity(unittest.TestCase):
             self.assertIn("--expert-model-parallel-size 16", parsed_16["ARGS"])
             self.assertIn("--actor-num-nodes 2", parsed_16["ARGS"])
             self.assertIn("--actor-num-gpus-per-node 8", parsed_16["ARGS"])
+            self.assertIn(
+                "--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep",
+                parsed_16["ARGS"],
+            )
 
             kl0_script = REPO_ROOT / "scripts" / "run_kl0.sh"
             env_kl0_8l = dict(
@@ -220,29 +249,55 @@ class TestRepoIntegrity(unittest.TestCase):
             self.assertIn("--num-layers 8", parsed_kl0["ARGS"])
             self.assertIn("--moe-layer-freq [0]*3+[1]*5", parsed_kl0["ARGS"])
             self.assertIn("--expert-model-parallel-size 8", parsed_kl0["ARGS"])
-            self.assertIn("--moe-token-dispatcher-type alltoall", parsed_kl0["ARGS"])
-
-            # Verify independent DeepEP + DeepGEMM toggles and invalid value rejection.
-            env_deepep = dict(
-                base_env,
-                MEGATRON_KL0_ROOT=str(fake_engine_root),
-                RUN_DIR=str(td_path / "e2e_deepep"),
-                MOE_DISPATCHER="deepep",
-                MOE_EXPERT_GEMM="deepgemm",
-            )
-            legacy = subprocess.run(["bash", str(script)], env=env_deepep, text=True, capture_output=True)
-            self.assertNotEqual(legacy.returncode, 0)
-            self.assertIn("VALID_MOE_DISPATCHERS", legacy.stderr)
-            with (stub_pkg / "__init__.py").open("a") as module:
-                module.write('VALID_MOE_DISPATCHERS = ("alltoall", "deepep")\n')
-                module.write('VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")\n')
-            env_deepep["RUN_DIR"] = str(td_path / "e2e_supported")
-            out_deepep = subprocess.check_output(["bash", str(script)], env=env_deepep, text=True)
-            parsed_deepep = dict(line.split("=", 1) for line in out_deepep.splitlines() if "=" in line)
+            self.assertEqual(parsed_kl0["MOE_DISPATCHER"], "deepep")
+            self.assertEqual(parsed_kl0["MOE_EXPERT_GEMM"], "deepgemm")
             self.assertIn(
                 "--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep",
-                parsed_deepep["ARGS"],
+                parsed_kl0["ARGS"],
             )
+
+            # Single-flag overrides and native_train defaults / invalid combo rejection.
+            env_single_override = dict(
+                base_env,
+                MEGATRON_KL0_ROOT=str(fake_engine_root),
+                RUN_DIR=str(td_path / "e2e_only_a2a"),
+                MOE_DISPATCHER="alltoall",
+            )
+            p_ov = dict(
+                line.split("=", 1)
+                for line in subprocess.check_output(["bash", str(script)], env=env_single_override, text=True).splitlines()
+                if "=" in line
+            )
+            self.assertEqual((p_ov["MOE_DISPATCHER"], p_ov["MOE_EXPERT_GEMM"]), ("alltoall", "deepgemm"))
+            self.assertIn("--moe-token-dispatcher-type alltoall", p_ov["ARGS"])
+
+            env_native = dict(
+                base_env,
+                MEGATRON_KL0_ROOT=str(fake_engine_root),
+                RUN_DIR=str(td_path / "e2e_native"),
+                ROLLOUT_BACKEND="native_train",
+            )
+            p_nt = dict(
+                line.split("=", 1)
+                for line in subprocess.check_output(["bash", str(script)], env=env_native, text=True).splitlines()
+                if "=" in line
+            )
+            self.assertEqual((p_nt["MOE_DISPATCHER"], p_nt["MOE_EXPERT_GEMM"]), ("alltoall", "te"))
+
+            bad_native = subprocess.run(
+                ["bash", str(script)],
+                env=dict(
+                    base_env,
+                    MEGATRON_KL0_ROOT=str(fake_engine_root),
+                    RUN_DIR=str(td_path / "e2e_native_bad"),
+                    ROLLOUT_BACKEND="native_train",
+                    MOE_EXPERT_GEMM="deepgemm",
+                ),
+                text=True,
+                capture_output=True,
+            )
+            self.assertNotEqual(bad_native.returncode, 0)
+            self.assertIn("MOE_EXPERT_GEMM=te", bad_native.stderr)
 
             bad_disp = subprocess.run(
                 ["bash", str(script)],

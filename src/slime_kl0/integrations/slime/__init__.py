@@ -9,7 +9,11 @@ from .dual_engine import (
     make_rollout_data_postprocess_hook,
     make_rollout_sample_hook,
 )
-from .entrypoint import configure_kl0
+from .entrypoint import (
+    configure_kl0,
+    megatron_actor_runtime_env,
+    megatron_dispatcher_cli_args,
+)
 from .options import add_kl0_arguments
 from .samples import (
     apply_trace_to_sample,
@@ -53,6 +57,8 @@ __all__ = [
     "make_rollout_sample_hook",
     "make_shared_rollout_fn",
     "make_shared_rollout_postprocess_hook",
+    "megatron_actor_runtime_env",
+    "megatron_dispatcher_cli_args",
     "plan_continuous_ep_shards",
     "plan_fixed_ep_shards",
     "training_traces_from_rollout_data",

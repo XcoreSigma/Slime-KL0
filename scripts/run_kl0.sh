@@ -29,8 +29,6 @@ mkdir -p "$RUN_DIR"
 export CUDA_VISIBLE_DEVICES="$GPUS"
 export PYTHONPATH="$REPO_ROOT/src:${MEGATRON_KL0_ROOT:+$MEGATRON_KL0_ROOT/src:}${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
 
-python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
-
 # Deterministic CUDA / NCCL environment
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
 export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
@@ -50,6 +48,7 @@ export NCCL_CUMEM_ENABLE=0
 export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 
 # Shared Megatron model settings
+export KL0_PRESET=${KL0_PRESET:-default}
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
 export CAUSAL_DIAG=${CAUSAL_DIAG:-1}
 export STABLE_IX=${STABLE_IX:-1}
@@ -60,8 +59,6 @@ export NO_BF16_RED=${NO_BF16_RED:-1}
 export TRAIN_PAD=${TRAIN_PAD:-floor}
 export MOE_PAD=${MOE_PAD:-active}
 export EXPERT_ROWS=${EXPERT_ROWS:-2048}
-export MOE_DISPATCHER=${MOE_DISPATCHER:-alltoall}
-export MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM:-te}
 export RESP_ONLY_LP=${RESP_ONLY_LP:-1}
 export LP_CHUNK=${LP_CHUNK:-1}
 export TILE=${TILE:-128}
@@ -71,8 +68,25 @@ export STEPS=${STEPS:-4}
 export N=${N:-16}
 export AUDIT=${AUDIT:-1}
 
-MOE_DISPATCHER_NORM=$(printf '%s' "$MOE_DISPATCHER" | tr '[:upper:]' '[:lower:]')
-MOE_EXPERT_GEMM_NORM=$(printf '%s' "$MOE_EXPERT_GEMM" | tr '[:upper:]' '[:lower:]')
+KL0_PRESET_NORM=$(printf '%s' "$KL0_PRESET" | tr '[:upper:]' '[:lower:]')
+case "$KL0_PRESET_NORM" in
+  default)
+    DEFAULT_MOE_DISPATCHER=deepep
+    DEFAULT_MOE_EXPERT_GEMM=deepgemm
+    ;;
+  compat)
+    DEFAULT_MOE_DISPATCHER=alltoall
+    DEFAULT_MOE_EXPERT_GEMM=te
+    ;;
+  *)
+    echo "Unsupported KL0_PRESET: $KL0_PRESET (expected default or compat)" >&2
+    exit 1
+    ;;
+esac
+export KL0_PRESET="$KL0_PRESET_NORM"
+
+MOE_DISPATCHER_NORM=$(printf '%s' "${MOE_DISPATCHER:-$DEFAULT_MOE_DISPATCHER}" | tr '[:upper:]' '[:lower:]')
+MOE_EXPERT_GEMM_NORM=$(printf '%s' "${MOE_EXPERT_GEMM:-$DEFAULT_MOE_EXPERT_GEMM}" | tr '[:upper:]' '[:lower:]')
 case "$MOE_DISPATCHER_NORM" in
   alltoall)
     MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type alltoall)
@@ -81,19 +95,23 @@ case "$MOE_DISPATCHER_NORM" in
     MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep)
     ;;
   *)
-    echo "Unsupported MOE_DISPATCHER: $MOE_DISPATCHER (expected alltoall or deepep)" >&2
+    echo "Unsupported MOE_DISPATCHER: ${MOE_DISPATCHER:-$DEFAULT_MOE_DISPATCHER} (expected alltoall or deepep)" >&2
     exit 1
     ;;
 esac
 case "$MOE_EXPERT_GEMM_NORM" in
   te|deepgemm) ;;
   *)
-    echo "Unsupported MOE_EXPERT_GEMM: $MOE_EXPERT_GEMM (expected te or deepgemm)" >&2
+    echo "Unsupported MOE_EXPERT_GEMM: ${MOE_EXPERT_GEMM:-$DEFAULT_MOE_EXPERT_GEMM} (expected te or deepgemm)" >&2
     exit 1
     ;;
 esac
 export MOE_DISPATCHER="$MOE_DISPATCHER_NORM"
 export MOE_EXPERT_GEMM="$MOE_EXPERT_GEMM_NORM"
+if [[ -n "${DG_JIT_CACHE_DIR:-}" ]]; then export DG_JIT_CACHE_DIR; fi
+if [[ -n "${MEGATRON_KL0_DEEPGEMM_CACHE_MODE:-}" ]]; then export MEGATRON_KL0_DEEPGEMM_CACHE_MODE; fi
+
+python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
 
 torchrun \
   --nnodes="$NNODES" \

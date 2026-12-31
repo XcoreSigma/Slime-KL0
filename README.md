@@ -101,14 +101,21 @@ The example generates 16 tokens for each of four requests. It checks rollout
 and replay before and after an optimizer update. Inspect the generated
 `piecewise_graph_summary.json` for the measured positions and differences.
 
-For a shared Megatron model, the launch scripts accept `MOE_DISPATCHER=deepep`
-and `MOE_EXPERT_GEMM=deepgemm` independently. The defaults are `alltoall` and
-`te`. Use a Megatron-KL0 build with the requested backend and install the
-matching GPU library on every worker. When launching slime directly, pass
-`--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`
-before model construction for DeepEP and set the corresponding environment
-variables on the training actors. Keep the dispatcher fixed to reproduce a
-previous sampling run.
+For a shared Megatron model, the default high-performance preset
+(`KL0_PRESET=default`) enables regular DeepEP (`MOE_DISPATCHER=deepep`) and
+DeepGEMM BF16 contiguous expert forward (`MOE_EXPERT_GEMM=deepgemm`, backward on
+TE). `KL0_PRESET=compat` and `ROLLOUT_BACKEND=native_train` default to
+`MOE_DISPATCHER=alltoall` and `MOE_EXPERT_GEMM=te`. Both switches can be
+overridden independently, and missing dependencies or incompatible `0.2.0`
+builds fail closed with instructions rather than silently falling back.
+
+When launching a slime Ray driver directly with `--kl0-backend megatron`, pass
+the pre-construction flags from `megatron_dispatcher_cli_args()` (defaulting to
+`--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`)
+and propagate `megatron_actor_runtime_env()` (including `DG_JIT_CACHE_DIR` /
+`MEGATRON_KL0_DEEPGEMM_CACHE_MODE` when configured) to the training actors.
+Heterogeneous `--kl0-backend sglang` audits are unaffected. Keep the dispatcher
+fixed to reproduce a previous sampling trajectory.
 
 ## Development
 

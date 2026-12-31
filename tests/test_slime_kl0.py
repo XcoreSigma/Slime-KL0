@@ -4,6 +4,7 @@ import contextlib
 from dataclasses import replace
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -135,7 +136,16 @@ class TestShared(unittest.TestCase):
                                    args=SimpleNamespace(rollout_temperature=1, tensor_model_parallel_size=1))
         self.kw = dict(weight_version="1", response_length=1, seed=123)
 
-    def _make_stub_module(self, *, version="0.2.0", generate_mock=None, close_mock=None, open_mock=None):
+    def _make_stub_module(
+        self,
+        *,
+        version="0.2.0",
+        generate_mock=None,
+        close_mock=None,
+        open_mock=None,
+        with_moe_caps=True,
+        with_default_moe_caps=True,
+    ):
         gen = generate_mock or Mock(
             return_value=SimpleNamespace(seqs=[Mock(tolist=lambda: [1, 2])], sampler_logprobs=[Vector([-1.0])])
         )
@@ -170,6 +180,12 @@ class TestShared(unittest.TestCase):
         mod.RolloutRequest = SimpleNamespace
         mod.make_request_seed = lambda b, s, i: b + s + i
         mod.reset_cpu_sync_group = Mock()
+        if with_moe_caps:
+            mod.VALID_MOE_DISPATCHERS = ("alltoall", "deepep")
+            mod.VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")
+        if with_default_moe_caps:
+            mod.DEFAULT_MOE_DISPATCHER = "deepep"
+            mod.DEFAULT_MOE_EXPERT_GEMM = "deepgemm"
         return mod, created, opener, closer, gen
 
     def test_sharing_and_cleanup(self):
@@ -230,6 +246,37 @@ class TestShared(unittest.TestCase):
             with patch("importlib.metadata.version", return_value="0.1.0"):
                 with self.assertRaisesRegex(ImportError, "0.1.0"):
                     load_megatron_kl0()
+
+        # Pre-MoE old 0.2.0 build fails closed on default deepep+deepgemm, succeeds on explicit compat/alltoall+te.
+        pre_moe_mod, *_ = self._make_stub_module(version="0.2.0", with_moe_caps=False, with_default_moe_caps=False)
+        with patch.dict(sys.modules, {"megatron_kl0": pre_moe_mod}):
+            with patch.dict(os.environ, {}, clear=False):
+                for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                    os.environ.pop(k, None)
+                with self.assertRaisesRegex(ImportError, "VALID_MOE_DISPATCHERS"):
+                    load_megatron_kl0()
+            with patch.dict(os.environ, {"KL0_PRESET": "compat"}, clear=False):
+                os.environ.pop("MOE_DISPATCHER", None)
+                os.environ.pop("MOE_EXPERT_GEMM", None)
+                api_compat = load_megatron_kl0()
+                self.assertEqual(api_compat.version, "0.2.0")
+
+        # Older 0.2.0 build with VALID_MOE_* but legacy alltoall+te defaults fails closed when relying on defaults.
+        legacy_def_mod, *_ = self._make_stub_module(version="0.2.0", with_moe_caps=True, with_default_moe_caps=False)
+        with patch.dict(sys.modules, {"megatron_kl0": legacy_def_mod}):
+            with patch.dict(os.environ, {}, clear=False):
+                for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                    os.environ.pop(k, None)
+                with self.assertRaisesRegex(ImportError, "DEFAULT_MOE_"):
+                    load_megatron_kl0()
+            # Explicit MOE_DISPATCHER + MOE_EXPERT_GEMM works on that build!
+            with patch.dict(
+                os.environ,
+                {"MOE_DISPATCHER": "deepep", "MOE_EXPERT_GEMM": "deepgemm"},
+                clear=False,
+            ):
+                api_exp = load_megatron_kl0()
+                self.assertEqual(api_exp.version, "0.2.0")
 
     def test_base_package_works_without_megatron_kl0_or_torch(self):
         # Disable site packages and the caller's PYTHONPATH in the child.

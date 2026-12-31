@@ -190,6 +190,12 @@ class SharedMegatronSession:
     def model_id(self) -> int:
         return id(self._model)
 
+    @property
+    def install_report(self) -> dict[str, Any] | None:
+        if isinstance(self._report, Mapping):
+            return dict(self._report)
+        return None
+
     def open(self) -> "SharedMegatronSession":
         """Install KL0 patches once on ``ctx.model`` via ``megatron_kl0.KL0Engine``."""
         if self._active:

@@ -30,8 +30,6 @@ mkdir -p "$RUN_DIR"
 export CUDA_VISIBLE_DEVICES="$GPUS"
 export PYTHONPATH="$REPO_ROOT/src:${MEGATRON_KL0_ROOT:+$MEGATRON_KL0_ROOT/src:}${SLIME_ROOT:-/root/slime}:${MEGATRON_ROOT:-/root/Megatron-LM}:${PYTHONPATH:-}"
 
-python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
-
 # Transport / runtime environment
 if [[ "$NNODES" -gt 1 ]]; then
   export NCCL_IB_DISABLE=${NCCL_IB_DISABLE:-0}
@@ -50,16 +48,33 @@ export PYTHONHASHSEED=42 OMP_NUM_THREADS=2 TOKENIZERS_PARALLELISM=false
 # and PIECEWISE_GRAPH=0 (-> batched_eager) resolve automatically inside Python.
 export KL0_PRESET=${KL0_PRESET:-default}
 export DSA_BACKEND=${DSA_BACKEND:-persistent}
-export MOE_DISPATCHER=${MOE_DISPATCHER:-alltoall}
-export MOE_EXPERT_GEMM=${MOE_EXPERT_GEMM:-te}
 export CASES=${CASES:-16:${WORLD_SIZE},512:${WORLD_SIZE},512:64}
 export REPEATS=${REPEATS:-1}
 export CHECK_KL0=${CHECK_KL0:-1}
 export STRICT_KL0=${STRICT_KL0:-1}
 export MEM_FRACTION=${MEM_FRACTION:-0.80}
 
-MOE_DISPATCHER_NORM=$(printf '%s' "$MOE_DISPATCHER" | tr '[:upper:]' '[:lower:]')
-MOE_EXPERT_GEMM_NORM=$(printf '%s' "$MOE_EXPERT_GEMM" | tr '[:upper:]' '[:lower:]')
+KL0_PRESET_NORM=$(printf '%s' "$KL0_PRESET" | tr '[:upper:]' '[:lower:]')
+case "$KL0_PRESET_NORM" in
+  default|compat) ;;
+  *)
+    echo "Unsupported KL0_PRESET: $KL0_PRESET (expected default or compat)" >&2
+    exit 1
+    ;;
+esac
+export KL0_PRESET="$KL0_PRESET_NORM"
+
+EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
+if [[ "$KL0_PRESET_NORM" == "compat" || "$EFFECTIVE_BACKEND" == "native_train" ]]; then
+  DEFAULT_MOE_DISPATCHER=alltoall
+  DEFAULT_MOE_EXPERT_GEMM=te
+else
+  DEFAULT_MOE_DISPATCHER=deepep
+  DEFAULT_MOE_EXPERT_GEMM=deepgemm
+fi
+
+MOE_DISPATCHER_NORM=$(printf '%s' "${MOE_DISPATCHER:-$DEFAULT_MOE_DISPATCHER}" | tr '[:upper:]' '[:lower:]')
+MOE_EXPERT_GEMM_NORM=$(printf '%s' "${MOE_EXPERT_GEMM:-$DEFAULT_MOE_EXPERT_GEMM}" | tr '[:upper:]' '[:lower:]')
 case "$MOE_DISPATCHER_NORM" in
   alltoall)
     MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type alltoall)
@@ -68,21 +83,28 @@ case "$MOE_DISPATCHER_NORM" in
     MOE_DISPATCHER_ARGS=(--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep)
     ;;
   *)
-    echo "Unsupported MOE_DISPATCHER: $MOE_DISPATCHER (expected alltoall or deepep)" >&2
+    echo "Unsupported MOE_DISPATCHER: ${MOE_DISPATCHER:-$DEFAULT_MOE_DISPATCHER} (expected alltoall or deepep)" >&2
     exit 1
     ;;
 esac
 case "$MOE_EXPERT_GEMM_NORM" in
   te|deepgemm) ;;
   *)
-    echo "Unsupported MOE_EXPERT_GEMM: $MOE_EXPERT_GEMM (expected te or deepgemm)" >&2
+    echo "Unsupported MOE_EXPERT_GEMM: ${MOE_EXPERT_GEMM:-$DEFAULT_MOE_EXPERT_GEMM} (expected te or deepgemm)" >&2
     exit 1
     ;;
 esac
+if [[ "$EFFECTIVE_BACKEND" == "native_train" && "$MOE_EXPERT_GEMM_NORM" != "te" ]]; then
+  echo "Invalid combination: ROLLOUT_BACKEND=native_train requires MOE_EXPERT_GEMM=te (got $MOE_EXPERT_GEMM_NORM)" >&2
+  exit 1
+fi
 export MOE_DISPATCHER="$MOE_DISPATCHER_NORM"
 export MOE_EXPERT_GEMM="$MOE_EXPERT_GEMM_NORM"
+if [[ -n "${DG_JIT_CACHE_DIR:-}" ]]; then export DG_JIT_CACHE_DIR; fi
+if [[ -n "${MEGATRON_KL0_DEEPGEMM_CACHE_MODE:-}" ]]; then export MEGATRON_KL0_DEEPGEMM_CACHE_MODE; fi
 
-EFFECTIVE_BACKEND=$(printf '%s' "${ROLLOUT_BACKEND:-}" | tr '[:upper:]' '[:lower:]')
+python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
+
 if [[ "$EFFECTIVE_BACKEND" == "native_train" ]]; then
   DET_MODE=${DET_MODE:-0}
   LP_CHUNK=${LP_CHUNK:-256}

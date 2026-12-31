@@ -587,6 +587,20 @@ class SharedMegatronActorMixin:
         session: SharedMegatronSession | None = getattr(self, "_kl0_session", None)
         if session is None:
             return {"active": False}
+        report = session.install_report or {}
+        moe_evidence: dict[str, Any] = {
+            "moe_dispatcher": report.get("moe_dispatcher", getattr(self._kl0_config, "moe_dispatcher", None)),
+            "moe_expert_gemm": report.get("moe_expert_gemm", getattr(self._kl0_config, "moe_expert_gemm", None)),
+            "moe_expert_gemm_backward": report.get("moe_expert_gemm_backward", "te"),
+        }
+        for key in (
+            "moe_dispatcher_verified",
+            "moe_expert_gemm_layers",
+            "deepgemm_jit_cache",
+            "moe_backend_evidence_dir",
+        ):
+            if key in report:
+                moe_evidence[key] = report[key]
         return {
             "rank": self._kl0_ctx.rank,
             "architecture": Backend.MEGATRON.architecture.value,
@@ -598,6 +612,7 @@ class SharedMegatronActorMixin:
             "update_count": session.update_count,
             "model_id": session.model_id,
             "last_trained_rollout_id": self._kl0_last_trained_rollout_id,
+            "moe_backend": moe_evidence,
             "audit_reports": list(self._kl0_audit_reports),
         }
 

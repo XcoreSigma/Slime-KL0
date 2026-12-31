@@ -22,11 +22,17 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 import importlib
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from typing import Any
 
 from ...backends import Backend, EngineMode
+from ...backends.megatron.engine import (
+    VALID_MOE_DISPATCHERS,
+    VALID_MOE_EXPERT_GEMMS,
+    resolve_effective_moe_backends,
+)
 from ...config import AuditPolicy
 from .options import backend_policy
 from .shared_actor import (
@@ -142,6 +148,124 @@ def _resolve_reward_fn(args: Any) -> Callable[[Any, Any], float] | None:
     return loaded
 
 
+def megatron_dispatcher_cli_args(
+    moe_dispatcher: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Return pre-model-construction Megatron CLI flags for homogeneous rollout/training."""
+    if moe_dispatcher is None:
+        resolved, _, _, _ = resolve_effective_moe_backends(env)
+    else:
+        resolved = str(moe_dispatcher).strip().lower()
+        if resolved not in VALID_MOE_DISPATCHERS:
+            raise ValueError(
+                f"Unsupported moe_dispatcher: {moe_dispatcher!r} (expected one of {VALID_MOE_DISPATCHERS})"
+            )
+    if resolved == "alltoall":
+        return ("--moe-token-dispatcher-type", "alltoall")
+    return (
+        "--moe-token-dispatcher-type",
+        "flex",
+        "--moe-enable-deepep",
+        "--moe-flex-dispatcher-backend",
+        "deepep",
+    )
+
+
+def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Build explicit MoE backend, JIT cache, and evidence env vars for Ray training actors."""
+    src = os.environ if env is None else env
+    disp, gemm, _, _ = resolve_effective_moe_backends(src)
+    out = {
+        "MOE_DISPATCHER": disp,
+        "MOE_EXPERT_GEMM": gemm,
+    }
+    for key in (
+        "KL0_PRESET",
+        "DG_JIT_CACHE_DIR",
+        "MEGATRON_KL0_DEEPGEMM_CACHE_MODE",
+        "MEGATRON_KL0_MOE_EVIDENCE_DIR",
+    ):
+        val = str(src.get(key, "") or "").strip()
+        if val:
+            out[key] = val
+    return out
+
+
+def _resolve_shared_moe_config(
+    args: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    cfg = getattr(args, "kl0_config", None)
+    if cfg is not None:
+        disp = str(getattr(cfg, "moe_dispatcher", "") or "").strip().lower()
+        gemm = str(getattr(cfg, "moe_expert_gemm", "") or "").strip().lower()
+        if disp or gemm:
+            env_disp, env_gemm, _, _ = resolve_effective_moe_backends(env)
+            disp = disp or env_disp
+            gemm = gemm or env_gemm
+            if disp not in VALID_MOE_DISPATCHERS:
+                raise ValueError(
+                    f"Unsupported kl0_config.moe_dispatcher: {disp!r} (expected one of {VALID_MOE_DISPATCHERS})"
+                )
+            if gemm not in VALID_MOE_EXPERT_GEMMS:
+                raise ValueError(
+                    f"Unsupported kl0_config.moe_expert_gemm: {gemm!r} (expected one of {VALID_MOE_EXPERT_GEMMS})"
+                )
+            return disp, gemm
+    disp, gemm, _, _ = resolve_effective_moe_backends(env)
+    return disp, gemm
+
+
+def _validate_megatron_dispatcher_args(args: Any, moe_dispatcher: str) -> None:
+    """Validate pre-model-construction Megatron dispatcher CLI args when present on ``args``."""
+    has_type = hasattr(args, "moe_token_dispatcher_type")
+    has_enable = hasattr(args, "moe_enable_deepep")
+    has_backend = hasattr(args, "moe_flex_dispatcher_backend")
+    if not (has_type or has_enable or has_backend):
+        return
+
+    hint = " ".join(megatron_dispatcher_cli_args(moe_dispatcher))
+    args_type = getattr(args, "moe_token_dispatcher_type", None)
+    args_enable = getattr(args, "moe_enable_deepep", None)
+    args_backend = getattr(args, "moe_flex_dispatcher_backend", None)
+
+    if moe_dispatcher == "deepep":
+        if has_type and (args_type is None or str(args_type).strip().lower() != "flex"):
+            raise ValueError(
+                f"shared Megatron KL0 with MOE_DISPATCHER=deepep requires pre-model-construction "
+                f"moe_token_dispatcher_type='flex', got {args_type!r}. Pass `{hint}` before model "
+                "construction, or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
+            )
+        if has_enable and args_enable is False:
+            raise ValueError(
+                f"shared Megatron KL0 with MOE_DISPATCHER=deepep requires moe_enable_deepep=True, "
+                f"got False. Pass `{hint}` before model construction, or switch to "
+                "MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
+            )
+        if has_backend and args_backend is not None and str(args_backend).strip().lower() != "deepep":
+            raise ValueError(
+                f"shared Megatron KL0 with MOE_DISPATCHER=deepep requires "
+                f"moe_flex_dispatcher_backend='deepep', got {args_backend!r}. Pass `{hint}` before "
+                "model construction, or switch to MOE_DISPATCHER=alltoall (or KL0_PRESET=compat)."
+            )
+    else:
+        if has_type and args_type is not None and str(args_type).strip().lower() != "alltoall":
+            raise ValueError(
+                f"shared Megatron KL0 with MOE_DISPATCHER=alltoall conflicts with "
+                f"moe_token_dispatcher_type={args_type!r}. Pass `{hint}` before model construction, "
+                "or set MOE_DISPATCHER=deepep."
+            )
+        if has_enable and args_enable is True:
+            raise ValueError(
+                f"shared Megatron KL0 with MOE_DISPATCHER=alltoall conflicts with "
+                f"moe_enable_deepep=True. Pass `{hint}` before model construction, "
+                "or set MOE_DISPATCHER=deepep."
+            )
+
+
 def configure_kl0(args: Any) -> Callable:
     """Set up rollout hooks before manager creation and return the training factory."""
     backend = Backend(args.kl0_backend)
@@ -155,6 +279,9 @@ def configure_kl0(args: Any) -> Callable:
         if current not in (None, "slime.rollout.sglang_rollout.generate_rollout", SHARED_ROLLOUT_FUNCTION_PATH):
             raise ValueError("cannot replace a custom rollout function with the Megatron backend")
         args.rollout_function_path = SHARED_ROLLOUT_FUNCTION_PATH
+        moe_dispatcher, moe_expert_gemm = _resolve_shared_moe_config(args)
+        args.kl0_moe_dispatcher = moe_dispatcher
+        args.kl0_moe_expert_gemm = moe_expert_gemm
         create_models = create_shared_training_models
     else:
         if getattr(args, "rollout_function_path", None) == SHARED_ROLLOUT_FUNCTION_PATH:
@@ -234,6 +361,9 @@ def validate_shared_ray_args(
         raise ValueError("shared Megatron KL0 requires unfiltered sampling")
     if getattr(args, "update_weight_transport", None) == "disk":
         raise ValueError("shared actors update in place and cannot reload rollout weights from disk")
+
+    moe_dispatcher, _ = _resolve_shared_moe_config(args)
+    _validate_megatron_dispatcher_args(args, moe_dispatcher)
 
     if getattr(args, "kl0_tokenizer", None) is not None and getattr(args, "kl0_tokenizer_path", None) is not None:
         raise ValueError("set either args.kl0_tokenizer_path or args.kl0_tokenizer, not both")
@@ -503,6 +633,8 @@ __all__ = [
     "create_shared_training_models",
     "extract_actor_handles",
     "generate_shared_rollout",
+    "megatron_actor_runtime_env",
+    "megatron_dispatcher_cli_args",
     "resolve_shared_actors",
     "shared_rollout_postprocess",
     "unbind_shared_actors",

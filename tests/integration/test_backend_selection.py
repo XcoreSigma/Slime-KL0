@@ -1,13 +1,19 @@
 """The slime driver derives the architecture from a single backend choice."""
 
 import argparse
+import os
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from slime_kl0 import Architecture, Backend, EngineMode
-from slime_kl0.integrations.slime import add_kl0_arguments, configure_kl0
+from slime_kl0.integrations.slime import (
+    add_kl0_arguments,
+    configure_kl0,
+    megatron_actor_runtime_env,
+    megatron_dispatcher_cli_args,
+)
 from slime_kl0.integrations.slime.entrypoint import (
     SHARED_ROLLOUT_FUNCTION_PATH,
     create_shared_training_models,
@@ -41,15 +47,93 @@ class BackendSelectionTests(unittest.TestCase):
             configure_kl0(arguments("--kl0-backend", "vllm"))
 
     def test_megatron_binds_shared_factory_and_honors_policy(self):
-        args = arguments("--kl0-backend", "megatron")
-        self.assertIs(configure_kl0(args), create_shared_training_models)
-        self.assertEqual(args.rollout_function_path, SHARED_ROLLOUT_FUNCTION_PATH)
-        self.assertEqual(args.kl0_policy, "strict")
-        self.assertEqual((args.kl0_architecture, args.kl0_engine_mode), ("homogeneous", "single"))
-        self.assertFalse(hasattr(args, "rollout_sample_hook_path"))
-        args = arguments("--kl0-backend", "megatron", "--kl0-policy", "report")
-        configure_kl0(args)
-        self.assertEqual(backend_policy(args, Backend.MEGATRON).value, "report")
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
+            args = arguments("--kl0-backend", "megatron")
+            self.assertIs(configure_kl0(args), create_shared_training_models)
+            self.assertEqual(args.rollout_function_path, SHARED_ROLLOUT_FUNCTION_PATH)
+            self.assertEqual(args.kl0_policy, "strict")
+            self.assertEqual((args.kl0_architecture, args.kl0_engine_mode), ("homogeneous", "single"))
+            self.assertEqual((args.kl0_moe_dispatcher, args.kl0_moe_expert_gemm), ("deepep", "deepgemm"))
+            self.assertFalse(hasattr(args, "rollout_sample_hook_path"))
+            args = arguments("--kl0-backend", "megatron", "--kl0-policy", "report")
+            configure_kl0(args)
+            self.assertEqual(backend_policy(args, Backend.MEGATRON).value, "report")
+
+    def test_megatron_pre_construction_dispatcher_flags_and_actor_env(self):
+        # Default CLI flags and actor runtime env use deepep + deepgemm.
+        self.assertEqual(
+            megatron_dispatcher_cli_args(env={}),
+            (
+                "--moe-token-dispatcher-type",
+                "flex",
+                "--moe-enable-deepep",
+                "--moe-flex-dispatcher-backend",
+                "deepep",
+            ),
+        )
+        self.assertEqual(
+            megatron_dispatcher_cli_args(env={"KL0_PRESET": "compat"}),
+            ("--moe-token-dispatcher-type", "alltoall"),
+        )
+        self.assertEqual(
+            megatron_dispatcher_cli_args(env={"MOE_DISPATCHER": "alltoall"}),
+            ("--moe-token-dispatcher-type", "alltoall"),
+        )
+        actor_env = megatron_actor_runtime_env(
+            env={"DG_JIT_CACHE_DIR": "/tmp/dg_cache", "MEGATRON_KL0_DEEPGEMM_CACHE_MODE": "reuse"}
+        )
+        self.assertEqual(actor_env["MOE_DISPATCHER"], "deepep")
+        self.assertEqual(actor_env["MOE_EXPERT_GEMM"], "deepgemm")
+        self.assertEqual(actor_env["DG_JIT_CACHE_DIR"], "/tmp/dg_cache")
+        self.assertEqual(actor_env["MEGATRON_KL0_DEEPGEMM_CACHE_MODE"], "reuse")
+        self.assertNotIn("KL0_PRESET", actor_env)
+        compat_env = megatron_actor_runtime_env(env={"KL0_PRESET": "compat"})
+        self.assertEqual(compat_env["KL0_PRESET"], "compat")
+        self.assertEqual((compat_env["MOE_DISPATCHER"], compat_env["MOE_EXPERT_GEMM"]), ("alltoall", "te"))
+
+        # Pre-model-construction Megatron args validation rejects mismatched dispatcher flags.
+        with patch.dict(os.environ, {}, clear=False):
+            for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                os.environ.pop(k, None)
+            bad_args = arguments("--kl0-backend", "megatron")
+            bad_args.moe_token_dispatcher_type = "alltoall"
+            with self.assertRaisesRegex(ValueError, "MOE_DISPATCHER=alltoall"):
+                configure_kl0(bad_args)
+
+            ok_args = arguments("--kl0-backend", "megatron")
+            ok_args.moe_token_dispatcher_type = "flex"
+            ok_args.moe_enable_deepep = True
+            ok_args.moe_flex_dispatcher_backend = "deepep"
+            configure_kl0(ok_args)
+            self.assertEqual((ok_args.kl0_moe_dispatcher, ok_args.kl0_moe_expert_gemm), ("deepep", "deepgemm"))
+
+        # Compat / explicit alltoall accepts alltoall args and rejects flex args.
+        with patch.dict(os.environ, {"KL0_PRESET": "compat"}, clear=False):
+            os.environ.pop("MOE_DISPATCHER", None)
+            os.environ.pop("MOE_EXPERT_GEMM", None)
+            a2a_args = arguments("--kl0-backend", "megatron")
+            a2a_args.moe_token_dispatcher_type = "alltoall"
+            configure_kl0(a2a_args)
+            self.assertEqual((a2a_args.kl0_moe_dispatcher, a2a_args.kl0_moe_expert_gemm), ("alltoall", "te"))
+
+            flex_args = arguments("--kl0-backend", "megatron")
+            flex_args.moe_token_dispatcher_type = "flex"
+            with self.assertRaisesRegex(ValueError, "alltoall"):
+                configure_kl0(flex_args)
+
+        # Heterogeneous SGLang backend is NOT constrained by Megatron KL0 MoE dispatcher defaults.
+        factory = object()
+        modules = {"slime.ray.placement_group": SimpleNamespace(create_training_models=factory)}
+        with patch.dict(sys.modules, modules):
+            with patch.dict(os.environ, {}, clear=False):
+                for k in ("KL0_PRESET", "ROLLOUT_BACKEND", "MOE_DISPATCHER", "MOE_EXPERT_GEMM"):
+                    os.environ.pop(k, None)
+                sg_args = arguments("--kl0-backend", "sglang")
+                sg_args.moe_token_dispatcher_type = "alltoall"
+                self.assertIs(configure_kl0(sg_args), factory)
+                self.assertFalse(hasattr(sg_args, "kl0_moe_dispatcher"))
 
     def test_sglang_preserves_upstream_rollout_and_weight_updates(self):
         factory = object()

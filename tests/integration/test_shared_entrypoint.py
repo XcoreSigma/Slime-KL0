@@ -498,6 +498,13 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 # Round 0 via top-level generate_shared_rollout using RolloutManager's deepcopied args.
                 out0 = generate_shared_rollout(rollout_manager_args, rollout_id=0, data_source=ds)
                 self.assertEqual(len(out0.samples), 2)
+                state0 = raw_actors[0].get_kl0_state()
+                self.assertIn("moe_backend", state0)
+                self.assertEqual(state0["moe_backend"]["moe_dispatcher"], "deepep")
+                self.assertEqual(state0["moe_backend"]["moe_expert_gemm"], "deepgemm")
+                self.assertEqual(state0["moe_backend"]["moe_expert_gemm_backward"], "te")
+                self.assertTrue(state0["moe_backend"]["moe_dispatcher_verified"])
+                self.assertIsInstance(state0["moe_backend"]["deepgemm_jit_cache"], dict)
                 self.assertTrue(all(isinstance(grp, list) and len(grp) == 2 for grp in out0.samples))
                 for grp in out0.samples:
                     for sample in grp:

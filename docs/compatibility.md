@@ -80,3 +80,26 @@ Match models, weights, precision, total GPU count, prompts and generation
 budgets for performance comparisons. Include weight synchronization in wall
 time and count response tokens consumed by training. For asynchronous runs,
 report queue wait time and policy version lag separately.
+
+## Migrating existing scripts and handling older `megatron-kl0==0.2.0` builds
+
+- **Default MoE backend change**: Homogeneous `megatron` runs with
+  `KL0_PRESET=default` now default to `MOE_DISPATCHER=deepep` (regular DeepEP
+  through Megatron Flex) and `MOE_EXPERT_GEMM=deepgemm` (BF16 contiguous
+  forward, TE backward). To keep legacy All-to-All + TE behavior or reproduce
+  an earlier sampling trajectory bit-for-bit across runs, set
+  `MOE_DISPATCHER=alltoall MOE_EXPERT_GEMM=te` or `KL0_PRESET=compat`.
+- **Same-version capability checks**: `load_megatron_kl0()` inspects runtime
+  capability exports (`VALID_MOE_DISPATCHERS`, `VALID_MOE_EXPERT_GEMMS`,
+  `DEFAULT_MOE_DISPATCHER`, `DEFAULT_MOE_EXPERT_GEMM`) in addition to the
+  `0.2.0` version string. If an older `megatron-kl0==0.2.0` build lacks DeepEP /
+  DeepGEMM support or uses legacy defaults, `Slime-KL0` fails closed with
+  instructions to upgrade `megatron-kl0` or explicitly set
+  `MOE_DISPATCHER=alltoall MOE_EXPERT_GEMM=te` (or `KL0_PRESET=compat`).
+- **Sampling trajectories vs same-version KL0**: Switching `MOE_DISPATCHER`
+  between `alltoall` and `deepep` changes collective reduction order and can
+  change sampled token sequences across runs, while preserving 0 FP32 bit diffs
+  between rollout and training replay within each run.
+- **DeepGEMM JIT cache**: Reuse a writable `DG_JIT_CACHE_DIR` across compatible
+  runs to avoid recompilation overhead, or set
+  `MEGATRON_KL0_DEEPGEMM_CACHE_MODE=isolated` for clean cold-start audits.

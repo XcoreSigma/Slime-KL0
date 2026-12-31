@@ -17,6 +17,8 @@ class Vec(list):
 @dataclass
 class FakeKL0Config:
     rollout_backend: str = "piecewise_graph"
+    moe_dispatcher: str = "deepep"
+    moe_expert_gemm: str = "deepgemm"
 
     @classmethod
     def from_env(cls) -> "FakeKL0Config":
@@ -125,7 +127,22 @@ def make_fake_megatron_kl0(
         def open(self) -> dict[str, Any]:
             self.opened = True
             tracker.open_calls += 1
-            return {"installed": True, "engine": self}
+            disp = getattr(self.config, "moe_dispatcher", "deepep")
+            gemm = getattr(self.config, "moe_expert_gemm", "deepgemm")
+            return {
+                "installed": True,
+                "engine": self,
+                "moe_dispatcher": disp,
+                "moe_dispatcher_verified": {
+                    "dispatcher": disp,
+                    "verified": True,
+                    "moe_layers": 1,
+                },
+                "moe_expert_gemm": gemm,
+                "moe_expert_gemm_backward": "te",
+                "moe_expert_gemm_layers": 1,
+                "deepgemm_jit_cache": {"path": "/tmp/fake_dg_cache", "mode": "explicit", "reusable": True},
+            }
 
         def close(self) -> None:
             if not self.opened:
@@ -166,4 +183,16 @@ def make_fake_megatron_kl0(
     mod.RolloutRequest = FakeRolloutRequest
     mod.make_request_seed = fake_make_request_seed
     mod.reset_cpu_sync_group = fake_reset_cpu_sync_group
+    mod.VALID_MOE_DISPATCHERS = ("alltoall", "deepep")
+    mod.VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")
+    mod.DEFAULT_MOE_DISPATCHER = "deepep"
+    mod.DEFAULT_MOE_EXPERT_GEMM = "deepgemm"
+    mod.COMPAT_MOE_DISPATCHER = "alltoall"
+    mod.COMPAT_MOE_EXPERT_GEMM = "te"
+    mod.megatron_dispatcher_args = lambda d="deepep": (
+        ("--moe-token-dispatcher-type", "alltoall")
+        if str(d).strip().lower() == "alltoall"
+        else ("--moe-token-dispatcher-type", "flex", "--moe-enable-deepep", "--moe-flex-dispatcher-backend", "deepep")
+    )
+    mod.configure_deepgemm_jit_cache = lambda *a, **kw: {"dir": "/tmp/fake_dg_cache", "mode": "reuse", "isolated": False}
     return mod, tracker
