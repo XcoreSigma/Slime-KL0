@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 import unittest
@@ -35,6 +36,29 @@ def arguments(*argv):
 
 
 class BackendSelectionTests(unittest.TestCase):
+    def test_import_does_not_change_sglang_cache(self):
+        env = dict(os.environ, DG_JIT_CACHE_DIR="/tmp/driver")
+        env.pop("SGLANG_DG_CACHE_DIR", None)
+        subprocess.run([sys.executable, "-B", "-c",
+                        "import os, slime_kl0.integrations.slime; "
+                        "assert 'SGLANG_DG_CACHE_DIR' not in os.environ"], env=env, check=True)
+
+    def test_shared_driver_recovers_only_sglang_redirect_and_forwards_toggles(self):
+        from slime_kl0.integrations.slime import entrypoint
+        wrapper = SimpleNamespace(envs=SimpleNamespace(SGLANG_DG_CACHE_DIR=SimpleNamespace(get=lambda: "/tmp/sg")))
+        flags = {"MEGATRON_KL0_GRAPH_MOE_STATIC": "0", "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL": "0",
+                 "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS": "128"}
+        with patch.object(entrypoint, "_DRIVER_DG_CACHE", "/tmp/driver"), patch.dict(
+            sys.modules, {"sglang.srt.layers.deep_gemm_wrapper.compile_utils": wrapper}
+        ), patch.dict(os.environ, flags, clear=True):
+            for observed, expected in [("/tmp/sg", "/tmp/driver"), ("/tmp/new", "/tmp/new")]:
+                os.environ["DG_JIT_CACHE_DIR"] = observed
+                configure_kl0(arguments("--kl0-backend", "megatron"))
+                env = megatron_actor_runtime_env()
+                self.assertEqual(env["DG_JIT_CACHE_DIR"], expected)
+                self.assertEqual(env["SGLANG_DG_CACHE_DIR"], expected)
+                self.assertEqual({k: env[k] for k in flags}, flags)
+
     def test_driver_selection_survives_manager_env_and_rejects_actor_drift(self):
         args = arguments("--kl0-backend", "megatron")
         args.moe_token_dispatcher_type = "alltoall"

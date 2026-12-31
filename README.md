@@ -103,11 +103,13 @@ and replay before and after an optimizer update. Inspect the generated
 
 For a shared Megatron model, the default high-performance preset
 (`KL0_PRESET=default`) enables regular DeepEP (`MOE_DISPATCHER=deepep`) and
-DeepGEMM BF16 contiguous expert forward (`MOE_EXPERT_GEMM=deepgemm`, backward on
-TE). `KL0_PRESET=compat` and `ROLLOUT_BACKEND=native_train` default to
+DeepGEMM BF16 expert forward (`MOE_EXPERT_GEMM=deepgemm`). Eligible small
+decode batches use masked GEMM. Training uses contiguous GEMM for the
+forward pass and Transformer Engine for the backward pass.
+`KL0_PRESET=compat` and `ROLLOUT_BACKEND=native_train` default to
 `MOE_DISPATCHER=alltoall` and `MOE_EXPERT_GEMM=te`. Both switches can be
 overridden independently, and missing dependencies or incompatible `0.2.0`
-builds fail closed with instructions rather than silently falling back.
+builds stop setup with instructions for resolving the conflict.
 
 When launching a slime Ray driver directly with `--kl0-backend megatron`, pass
 the pre-construction flags from `megatron_dispatcher_cli_args()` (defaulting to

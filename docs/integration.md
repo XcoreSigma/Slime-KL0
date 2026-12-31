@@ -176,7 +176,7 @@ For chat-message datasets such as DAPO (`list[dict]` messages), pass
 ### MoE dispatcher flags, actor environment, and backend evidence
 
 For `--kl0-backend megatron`, the default preset (`KL0_PRESET=default`) uses
-regular DeepEP (`MOE_DISPATCHER=deepep`) and DeepGEMM BF16 contiguous expert
+regular DeepEP (`MOE_DISPATCHER=deepep`) and DeepGEMM BF16 expert
 forward (`MOE_EXPERT_GEMM=deepgemm`, TE backward), while `KL0_PRESET=compat`
 defaults to `alltoall` + `te`. Pass the pre-construction Megatron CLI flags
 from `megatron_dispatcher_cli_args()` before building the model and pass
@@ -191,6 +191,14 @@ capabilities are missing. Each shared actor reports active backend verification
 and JIT cache info via `actor.get_kl0_state()["moe_backend"]`. These checks
 apply only to homogeneous `--kl0-backend megatron` runs and do not alter
 heterogeneous `--kl0-backend sglang` audits.
+
+For shared jobs, prepare `megatron_actor_runtime_env()` before importing slime
+or SGLang. If you specify `DG_JIT_CACHE_DIR`, the helper sets the same path
+for `SGLANG_DG_CACHE_DIR` in the actor environment so imports preserve the
+selected cache. It also forwards `MEGATRON_KL0_GRAPH_MOE_STATIC`,
+`MEGATRON_KL0_DEEPGEMM_MASKED_EVAL` and
+`MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS`. By default, eligible small
+evaluation batches use masked GEMM and training uses contiguous GEMM.
 
 The shared training factory binds the actor group and installs the
 pre-update audit. Leave

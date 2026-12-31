@@ -173,21 +173,20 @@ def megatron_dispatcher_cli_args(
     )
 
 
+# Importing the audit hooks must leave SGLang-only jobs' environment untouched.
+_DRIVER_DG_CACHE = os.environ.get("DG_JIT_CACHE_DIR", "").strip()
+
+
 def _sync_sglang_dg_cache_env() -> None:
-    """Keep SGLANG_DG_CACHE_DIR aligned with explicit DG_JIT_CACHE_DIR.
-
-    Upstream ``sglang.srt.layers.deep_gemm_wrapper.compile_utils`` overwrites
-    ``os.environ["DG_JIT_CACHE_DIR"]`` with ``SGLANG_DG_CACHE_DIR`` on import
-    (defaulting to ``~/.cache/sglang/deep_gemm``). Mirroring ``DG_JIT_CACHE_DIR``
-    into ``SGLANG_DG_CACHE_DIR`` before ``slime``/``sglang`` is imported preserves
-    explicit user cache paths and cross-process JIT reuse inside Ray actors.
-    """
-    dg_dir = str(os.environ.get("DG_JIT_CACHE_DIR", "") or "").strip()
-    if dg_dir and not str(os.environ.get("SGLANG_DG_CACHE_DIR", "") or "").strip():
+    """Restore a driver path overwritten during slime imports, only for shared jobs."""
+    dg_dir = os.environ.get("DG_JIT_CACHE_DIR", "").strip()
+    wrapper = sys.modules.get("sglang.srt.layers.deep_gemm_wrapper.compile_utils")
+    setting = getattr(getattr(wrapper, "envs", None), "SGLANG_DG_CACHE_DIR", None)
+    if _DRIVER_DG_CACHE and setting is not None and dg_dir == setting.get():
+        dg_dir = _DRIVER_DG_CACHE
+        os.environ["DG_JIT_CACHE_DIR"] = dg_dir
+    if dg_dir:
         os.environ["SGLANG_DG_CACHE_DIR"] = dg_dir
-
-
-_sync_sglang_dg_cache_env()
 
 
 def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -203,12 +202,15 @@ def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str
         "DG_JIT_CACHE_DIR",
         "SGLANG_DG_CACHE_DIR",
         "MEGATRON_KL0_DEEPGEMM_CACHE_MODE",
+        "MEGATRON_KL0_GRAPH_MOE_STATIC",
+        "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL",
+        "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS",
         "MEGATRON_KL0_MOE_EVIDENCE_DIR",
     ):
         val = str(src.get(key, "") or "").strip()
         if val:
             out[key] = val
-    if "DG_JIT_CACHE_DIR" in out and "SGLANG_DG_CACHE_DIR" not in out:
+    if "DG_JIT_CACHE_DIR" in out:
         out["SGLANG_DG_CACHE_DIR"] = out["DG_JIT_CACHE_DIR"]
     return out
 

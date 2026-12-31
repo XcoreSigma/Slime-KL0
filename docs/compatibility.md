@@ -85,10 +85,11 @@ report queue wait time and policy version lag separately.
 
 - **Default MoE backend change**: Homogeneous `megatron` runs with
   `KL0_PRESET=default` now default to `MOE_DISPATCHER=deepep` (regular DeepEP
-  through Megatron Flex) and `MOE_EXPERT_GEMM=deepgemm` (BF16 contiguous
-  forward, TE backward). To keep legacy All-to-All + TE behavior or reproduce
-  an earlier sampling trajectory bit-for-bit across runs, set
-  `MOE_DISPATCHER=alltoall MOE_EXPERT_GEMM=te` or `KL0_PRESET=compat`.
+  through Megatron Flex) and `MOE_EXPERT_GEMM=deepgemm` (BF16 masked
+  or contiguous forward, TE backward). Set
+  `MOE_DISPATCHER=alltoall MOE_EXPERT_GEMM=te` to keep the previous MoE backends.
+  For trajectory comparisons, also match the remaining settings, weights,
+  inputs and seeds. The `compat` preset changes other settings too.
 - **Same-version capability checks**: `load_megatron_kl0()` inspects runtime
   capability exports (`VALID_MOE_DISPATCHERS`, `VALID_MOE_EXPERT_GEMMS`,
   `DEFAULT_MOE_DISPATCHER`, `DEFAULT_MOE_EXPERT_GEMM`) in addition to the
