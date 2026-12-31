@@ -173,6 +173,23 @@ def megatron_dispatcher_cli_args(
     )
 
 
+def _sync_sglang_dg_cache_env() -> None:
+    """Keep SGLANG_DG_CACHE_DIR aligned with explicit DG_JIT_CACHE_DIR.
+
+    Upstream ``sglang.srt.layers.deep_gemm_wrapper.compile_utils`` overwrites
+    ``os.environ["DG_JIT_CACHE_DIR"]`` with ``SGLANG_DG_CACHE_DIR`` on import
+    (defaulting to ``~/.cache/sglang/deep_gemm``). Mirroring ``DG_JIT_CACHE_DIR``
+    into ``SGLANG_DG_CACHE_DIR`` before ``slime``/``sglang`` is imported preserves
+    explicit user cache paths and cross-process JIT reuse inside Ray actors.
+    """
+    dg_dir = str(os.environ.get("DG_JIT_CACHE_DIR", "") or "").strip()
+    if dg_dir and not str(os.environ.get("SGLANG_DG_CACHE_DIR", "") or "").strip():
+        os.environ["SGLANG_DG_CACHE_DIR"] = dg_dir
+
+
+_sync_sglang_dg_cache_env()
+
+
 def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build explicit MoE backend, JIT cache, and evidence env vars for Ray training actors."""
     src = os.environ if env is None else env
@@ -184,12 +201,15 @@ def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str
     for key in (
         "KL0_PRESET",
         "DG_JIT_CACHE_DIR",
+        "SGLANG_DG_CACHE_DIR",
         "MEGATRON_KL0_DEEPGEMM_CACHE_MODE",
         "MEGATRON_KL0_MOE_EVIDENCE_DIR",
     ):
         val = str(src.get(key, "") or "").strip()
         if val:
             out[key] = val
+    if "DG_JIT_CACHE_DIR" in out and "SGLANG_DG_CACHE_DIR" not in out:
+        out["SGLANG_DG_CACHE_DIR"] = out["DG_JIT_CACHE_DIR"]
     return out
 
 
@@ -290,6 +310,7 @@ def configure_kl0(args: Any) -> Callable:
         moe_dispatcher, moe_expert_gemm = _resolve_shared_moe_config(args)
         args.kl0_moe_dispatcher = moe_dispatcher
         args.kl0_moe_expert_gemm = moe_expert_gemm
+        _sync_sglang_dg_cache_env()
         create_models = create_shared_training_models
     else:
         if getattr(args, "rollout_function_path", None) == SHARED_ROLLOUT_FUNCTION_PATH:

@@ -108,6 +108,7 @@ class BackendSelectionTests(unittest.TestCase):
         self.assertEqual(actor_env["MOE_DISPATCHER"], "deepep")
         self.assertEqual(actor_env["MOE_EXPERT_GEMM"], "deepgemm")
         self.assertEqual(actor_env["DG_JIT_CACHE_DIR"], "/tmp/dg_cache")
+        self.assertEqual(actor_env["SGLANG_DG_CACHE_DIR"], "/tmp/dg_cache")
         self.assertEqual(actor_env["MEGATRON_KL0_DEEPGEMM_CACHE_MODE"], "reuse")
         self.assertNotIn("KL0_PRESET", actor_env)
         compat_env = megatron_actor_runtime_env(env={"KL0_PRESET": "compat"})

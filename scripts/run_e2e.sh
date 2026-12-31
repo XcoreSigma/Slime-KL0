@@ -100,7 +100,10 @@ if [[ "$EFFECTIVE_BACKEND" == "native_train" && "$MOE_EXPERT_GEMM_NORM" != "te" 
 fi
 export MOE_DISPATCHER="$MOE_DISPATCHER_NORM"
 export MOE_EXPERT_GEMM="$MOE_EXPERT_GEMM_NORM"
-if [[ -n "${DG_JIT_CACHE_DIR:-}" ]]; then export DG_JIT_CACHE_DIR; fi
+if [[ -n "${DG_JIT_CACHE_DIR:-}" ]]; then
+  export DG_JIT_CACHE_DIR
+  export SGLANG_DG_CACHE_DIR="${SGLANG_DG_CACHE_DIR:-$DG_JIT_CACHE_DIR}"
+fi
 if [[ -n "${MEGATRON_KL0_DEEPGEMM_CACHE_MODE:-}" ]]; then export MEGATRON_KL0_DEEPGEMM_CACHE_MODE; fi
 
 python3 -B -c "from slime_kl0.backends.megatron import load_megatron_kl0; load_megatron_kl0()"
