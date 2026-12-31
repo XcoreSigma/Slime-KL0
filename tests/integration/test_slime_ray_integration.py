@@ -12,11 +12,9 @@ import contextlib
 import io
 import json
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 
 from slime_kl0 import Trace, compare
 from slime_kl0.backends.megatron import (
@@ -44,6 +42,7 @@ from slime_kl0.integrations.slime import (
     training_traces_from_rollout_data,
 )
 
+from ._module_stubs import stub_modules
 from ._fake_megatron_kl0 import FakeKL0Config, default_generate, make_fake_megatron_kl0
 
 
@@ -352,7 +351,7 @@ class TestSampleAndPreflightGuards(unittest.TestCase):
         def _mismatch_padded(vec):
             return [1, vec[1], vec[2], 1, vec[4], vec[5], vec[6]], [1, vec[1], vec[2], 3, vec[4], vec[5], vec[6]]
 
-        with patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+        with stub_modules({"megatron_kl0": fake_mod}):
             with SharedMegatronSession(ctx, FakeKL0Config(), initial_weight_version="0", collective_min_max=_mismatch_padded) as sess:
                 with self.assertRaisesRegex(CollectiveSyncError, "padded batch size"):
                     sess.generate({"q0": [1, 2]}, response_length=2, seed=7, pad_to=3, sync_preflight=True)
@@ -414,7 +413,7 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
 
     def test_two_round_standard_ray_loop_ep4_shared_instance(self):
         fake_mod, tracker = make_fake_megatron_kl0()
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_mod}):
             actors = self._make_ep4_actors(Path(tmp))
             initial_model_ids = [id(a.model[0]) for a in actors]
 
@@ -504,7 +503,7 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
 
     def test_continuous_ep4_with_idle_ranks_participating_in_lockstep(self):
         fake_mod, tracker = make_fake_megatron_kl0()
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_mod}):
             actors = self._make_ep4_actors(Path(tmp))
             # Only 2 prompts across 4 EP ranks -> ranks 2 & 3 receive [] and still participate!
             samples = [
@@ -533,7 +532,7 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
             return default_generate(ctx, cfg, prompts, resp_len, seed)
 
         fake_mod, _tracker = make_fake_megatron_kl0(generate_fn=_failing_generate)
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_mod}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_mod}):
             actors = self._make_ep4_actors(Path(tmp))
             samples = [_FakeSample(index=i, prompt=[1, 2]) for i in range(4)]
             generate_rollout = make_shared_rollout_fn(actors, response_length=2)

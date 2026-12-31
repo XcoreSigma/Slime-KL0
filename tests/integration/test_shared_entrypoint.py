@@ -13,7 +13,6 @@ import copy
 import importlib
 import importlib.util
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 import threading
 import types
@@ -49,6 +48,7 @@ from slime_kl0.integrations.slime.sync import (
     plan_fixed_ep_shards,
 )
 
+from ._module_stubs import stub_modules
 from ._fake_megatron_kl0 import (
     FakeKL0Config,
     default_generate,
@@ -348,7 +348,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
             # Unbound Ray lookup fails closed (and does not swallow lookup errors).
             fake_ray = _FakeRayModule()
             args_named = _valid_args(Path(tmp), kl0_actor_registry_name="missing-reg")
-            with patch.dict(sys.modules, {"ray": fake_ray}):
+            with stub_modules({"ray": fake_ray}):
                 with self.assertRaisesRegex(ValueError, "Failed to look up actor"):
                     generate_shared_rollout(args_named, 0, _GroupedDataSource([]))
 
@@ -413,7 +413,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
     def test_ray_registry_strong_ref_and_two_round_upstream_loop_with_evidence(self):
         fake_ray = _FakeRayModule()
         fake_megatron, _tracker = make_fake_megatron_kl0()
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_megatron}):
             tdir = Path(tmp)
             # Configure registry name on args BEFORE RolloutManager deepcopies args.
             args = _valid_args(
@@ -459,7 +459,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                     handles.append(_FakeRayActorHandle(actor))
                 return SimpleNamespace(_actor_handlers=handles), None
 
-            with patch.dict(sys.modules, {"ray": fake_ray}):
+            with stub_modules({"ray": fake_ray}):
                 actor_group, critic = create_shared_training_models(
                     args,
                     pgs=SimpleNamespace(),
@@ -617,7 +617,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
             self.assertEqual(args, copied_args)
 
             # Initialize actor first (actor process), then resolve paths inside rollout process.
-            with patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+            with stub_modules({"megatron_kl0": fake_megatron}):
                 actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
                 actor = actor_cls(rank=0, world_size=1)
                 actor.init(args, role="actor")
@@ -633,8 +633,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 slime_rollout_types.RolloutFnTrainOutput = lambda samples, metrics=None: SimpleNamespace(
                     samples=samples, metrics=metrics
                 )
-                with patch.dict(
-                    sys.modules,
+                with stub_modules(
                     {
                         "slime": types.ModuleType("slime"),
                         "slime.utils": types.ModuleType("slime.utils"),
@@ -668,9 +667,9 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 )
             )
             with patch("importlib.util.find_spec", return_value=None):
-                with patch.dict(
-                    sys.modules,
-                    {"megatron_kl0": fake_megatron, "transformers": fake_transformers},
+                with stub_modules(
+                    {"megatron_kl0": fake_megatron, "transformers": fake_transformers, "slime": None},
+                    absent=("slime.utils.processing_utils", "slime.utils.misc"),
                 ):
                     actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
                     actor = actor_cls(rank=0, world_size=1)
@@ -725,7 +724,7 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
 
     def test_single_rank_state_and_version_errors_coordinate_without_deadlock(self):
         fake_megatron, _tracker = make_fake_megatron_kl0()
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_megatron}):
             # Case 1: Only rank 0 has pending_version_bump=True; rank 1 is clean.
             actors, hub = self._make_barrier_actors(Path(tmp), world_size=2)
             actors[0]._kl0_pending_version_bump = True
@@ -845,7 +844,7 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
 
         # 16-rank concurrent preflight + rollout executes cleanly with zero deadlock.
         fake_megatron, _tracker = make_fake_megatron_kl0()
-        with TemporaryDirectory() as tmp, patch.dict(sys.modules, {"megatron_kl0": fake_megatron}):
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_megatron}):
             actors, hub = self._make_barrier_actors(Path(tmp), world_size=16)
             results, errors = self._run_concurrent(
                 [
@@ -880,7 +879,7 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
     def test_broken_slime_import_is_not_swallowed(self):
         fake_megatron, _tracker = make_fake_megatron_kl0()
         with patch("importlib.util.find_spec", return_value=SimpleNamespace(name="slime")):
-            with patch.dict(sys.modules, {"slime": None, "slime.rollout": None, "slime.rollout.base_types": None}):
+            with stub_modules({"slime": None, "slime.rollout": None, "slime.rollout.base_types": None}):
                 with self.assertRaises(ImportError):
                     _make_rollout_fn_output([], metrics=None)
 
@@ -894,8 +893,7 @@ class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
                 opt_param_scheduler=None,
                 tokenizer=None,
             )
-            with patch.dict(
-                sys.modules,
+            with stub_modules(
                 {
                     "megatron_kl0": fake_megatron,
                     "slime": None,

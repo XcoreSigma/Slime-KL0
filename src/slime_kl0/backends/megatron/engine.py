@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import importlib
 import importlib.metadata
 import importlib.util
+import os
 import sys
 from typing import Any
 
@@ -88,6 +89,14 @@ def load_megatron_kl0() -> MegatronEngineAPI:
             f"Installed 'megatron_kl0' is incompatible with 'megatron-kl0=={REQUIRED_MEGATRON_KL0_VERSION}': "
             f"missing top-level symbol(s): {', '.join(missing)}."
         )
+
+    # Older builds also report 0.2.0 but silently ignore the MoE environment switches.
+    for key, option, supported in (
+        ("MOE_DISPATCHER", "deepep", "VALID_MOE_DISPATCHERS"),
+        ("MOE_EXPERT_GEMM", "deepgemm", "VALID_MOE_EXPERT_GEMMS"),
+    ):
+        if os.getenv(key, "").strip().lower() == option and option not in getattr(mod, supported, ()):
+            raise ImportError(f"{key}={option} requires a Megatron-KL0 build with {supported}")
 
     engine_cls = getattr(mod, "KL0Engine")
     missing_methods = [m for m in _REQUIRED_ENGINE_METHODS if not callable(getattr(engine_cls, m, None))]

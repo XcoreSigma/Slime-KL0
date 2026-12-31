@@ -122,6 +122,7 @@ class TestRepoIntegrity(unittest.TestCase):
             torchrun_stub.write_text(
                 "#!/bin/bash\n"
                 "echo ROLLOUT_BACKEND=${ROLLOUT_BACKEND-<UNSET>}\n"
+                "echo CASES=${CASES-<UNSET>}\n"
                 "echo KL0_PRESET=${KL0_PRESET-<UNSET>}\n"
                 "echo DET_MODE=${DET_MODE-<UNSET>}\n"
                 "echo LP_CHUNK=${LP_CHUNK-<UNSET>}\n"
@@ -194,6 +195,7 @@ class TestRepoIntegrity(unittest.TestCase):
             )
             out_16 = subprocess.check_output(["bash", str(script)], env=env_16gpu, text=True)
             parsed_16 = dict(line.split("=", 1) for line in out_16.splitlines() if "=" in line)
+            self.assertEqual(parsed_16["CASES"], "16:16,512:16,512:64")
             self.assertIn("--nnodes=2", parsed_16["ARGS"])
             self.assertIn("--node-rank=1", parsed_16["ARGS"])
             self.assertIn("--nproc-per-node=8", parsed_16["ARGS"])
@@ -228,6 +230,13 @@ class TestRepoIntegrity(unittest.TestCase):
                 MOE_DISPATCHER="deepep",
                 MOE_EXPERT_GEMM="deepgemm",
             )
+            legacy = subprocess.run(["bash", str(script)], env=env_deepep, text=True, capture_output=True)
+            self.assertNotEqual(legacy.returncode, 0)
+            self.assertIn("VALID_MOE_DISPATCHERS", legacy.stderr)
+            with (stub_pkg / "__init__.py").open("a") as module:
+                module.write('VALID_MOE_DISPATCHERS = ("alltoall", "deepep")\n')
+                module.write('VALID_MOE_EXPERT_GEMMS = ("te", "deepgemm")\n')
+            env_deepep["RUN_DIR"] = str(td_path / "e2e_supported")
             out_deepep = subprocess.check_output(["bash", str(script)], env=env_deepep, text=True)
             parsed_deepep = dict(line.split("=", 1) for line in out_deepep.splitlines() if "=" in line)
             self.assertIn(

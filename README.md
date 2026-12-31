@@ -101,6 +101,15 @@ The example generates 16 tokens for each of four requests. It checks rollout
 and replay before and after an optimizer update. Inspect the generated
 `piecewise_graph_summary.json` for the measured positions and differences.
 
+For a shared Megatron model, the launch scripts accept `MOE_DISPATCHER=deepep`
+and `MOE_EXPERT_GEMM=deepgemm` independently. The defaults are `alltoall` and
+`te`. Use a Megatron-KL0 build with the requested backend and install the
+matching GPU library on every worker. When launching slime directly, pass
+`--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`
+before model construction for DeepEP and set the corresponding environment
+variables on the training actors. Keep the dispatcher fixed to reproduce a
+previous sampling run.
+
 ## Development
 
 ```bash
