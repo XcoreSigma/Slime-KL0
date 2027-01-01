@@ -114,10 +114,16 @@ builds stop setup with instructions for resolving the conflict.
 When launching a slime Ray driver directly with `--kl0-backend megatron`, pass
 the pre-construction flags from `megatron_dispatcher_cli_args()` (defaulting to
 `--moe-token-dispatcher-type flex --moe-enable-deepep --moe-flex-dispatcher-backend deepep`)
-and propagate `megatron_actor_runtime_env()` (including `DG_JIT_CACHE_DIR` /
-`MEGATRON_KL0_DEEPGEMM_CACHE_MODE` when configured) to the training actors.
-Heterogeneous `--kl0-backend sglang` audits are unaffected. Keep the dispatcher
-fixed to reproduce a previous sampling trajectory.
+and propagate `megatron_actor_runtime_env()` (which forwards
+`MEGATRON_KL0_CACHE_MODE`, `MEGATRON_KL0_CACHE_ROOT`,
+`MEGATRON_KL0_LEADER_PRECOMPILE`, subsystem cache directories including
+`DG_JIT_CACHE_DIR` / `SGLANG_DG_CACHE_DIR`, and decode flags such as
+`MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP` and `MEGATRON_KL0_GRAPH_DSA_MLA`) to the
+training actors. `SharedMegatronActor.init()` binds reusable fingerprinted
+caches before model initialization and exposes `kl0_cache` and
+`precompile_stats` via `get_kl0_state()`. Heterogeneous `--kl0-backend sglang`
+audits are unaffected. Keep the dispatcher fixed to reproduce a previous
+sampling trajectory.
 
 ## Development
 
