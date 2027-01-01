@@ -420,6 +420,18 @@ class SharedMegatronActorMixin:
         if role == "actor" and not getattr(args, "debug_rollout_only", False):
             _reject_unsupported_actor_modes(args)
             self._kl0_policy = backend_policy(args, Backend.MEGATRON)
+            # In reuse mode, bind fingerprinted cache dirs before super().init() so model/Megatron
+            # imports reuse the same caches. In isolated mode, defer until install_kl0() after
+            # torch.distributed is initialized so rank 0 validates/creates and broadcasts one shared dir.
+            if os.environ.get("MEGATRON_KL0_CACHE_MODE", "reuse").strip().lower() != "isolated":
+                try:
+                    mkl0 = load_megatron_kl0()
+                    cfg_caches = getattr(mkl0, "configure_kl0_caches", None)
+                    if callable(cfg_caches):
+                        cfg_caches(args=args, config=self._build_kl0_config(args))
+                except Exception:
+                    # Non-fatal before super().init(); install_kl0() validates caches strictly later.
+                    pass
         start_rollout_id = super().init(args, role, with_ref, with_opd_teacher)
         self._kl0_session = None
         self._kl0_audit_reports = []
@@ -606,6 +618,8 @@ class SharedMegatronActorMixin:
             "moe_expert_gemm_layers",
             "deepgemm_jit_cache",
             "moe_backend_evidence_dir",
+            "kl0_cache",
+            "precompile_stats",
         ):
             if key in report:
                 moe_evidence[key] = report[key]

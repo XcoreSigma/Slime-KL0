@@ -199,12 +199,25 @@ def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str
     }
     for key in (
         "KL0_PRESET",
+        "MEGATRON_KL0_CACHE_MODE",
+        "MEGATRON_KL0_CACHE_ROOT",
+        "TRITON_CACHE_DIR",
+        "TILELANG_CACHE_DIR",
+        "TILELANG_KERNEL_CACHE_USE_LIB_STAMP",
+        "CUDA_CACHE_PATH",
+        "TORCH_EXTENSIONS_DIR",
+        "TORCHINDUCTOR_CACHE_DIR",
+        "FLASHINFER_WORKSPACE_BASE",
+        "MEGATRON_KL0_KDA_CACHE_DIR",
+        "MEGATRON_KL0_LEADER_PRECOMPILE",
         "DG_JIT_CACHE_DIR",
         "SGLANG_DG_CACHE_DIR",
         "MEGATRON_KL0_DEEPGEMM_CACHE_MODE",
         "MEGATRON_KL0_GRAPH_MOE_STATIC",
+        "MEGATRON_KL0_GRAPH_DSA_MLA",
         "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL",
         "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS",
+        "MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP",
         "MEGATRON_KL0_MOE_EVIDENCE_DIR",
     ):
         val = str(src.get(key, "") or "").strip()

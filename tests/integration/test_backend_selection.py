@@ -221,3 +221,27 @@ class BackendSelectionTests(unittest.TestCase):
         args.rollout_sample_hook_path = ["project.on_sample"]
         with self.assertRaisesRegex(ValueError, "hooks"):
             configure_kl0(args)
+
+    def test_megatron_actor_runtime_env_propagates_caches_and_decode_flags(self):
+        from slime_kl0.integrations.slime.entrypoint import megatron_actor_runtime_env
+
+        env = {
+            "MEGATRON_KL0_CACHE_MODE": "reuse",
+            "MEGATRON_KL0_CACHE_ROOT": "/nvme/kl0_cache",
+            "TRITON_CACHE_DIR": "/nvme/kl0_cache/triton",
+            "TILELANG_CACHE_DIR": "/nvme/kl0_cache/tilelang",
+            "TILELANG_KERNEL_CACHE_USE_LIB_STAMP": "1",
+            "CUDA_CACHE_PATH": "/nvme/kl0_cache/cuda",
+            "TORCH_EXTENSIONS_DIR": "/nvme/kl0_cache/torch_ext",
+            "MEGATRON_KL0_KDA_CACHE_DIR": "/nvme/kl0_cache/kda",
+            "MEGATRON_KL0_LEADER_PRECOMPILE": "1",
+            "DG_JIT_CACHE_DIR": "/nvme/kl0_cache/deepgemm",
+            "MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP": "1",
+            "MEGATRON_KL0_GRAPH_DSA_MLA": "1",
+        }
+        got = megatron_actor_runtime_env(env)
+        for k, v in env.items():
+            self.assertEqual(got[k], v)
+        self.assertEqual(got["SGLANG_DG_CACHE_DIR"], "/nvme/kl0_cache/deepgemm")
+        self.assertEqual(got["MOE_DISPATCHER"], "deepep")
+        self.assertEqual(got["MOE_EXPERT_GEMM"], "deepgemm")
