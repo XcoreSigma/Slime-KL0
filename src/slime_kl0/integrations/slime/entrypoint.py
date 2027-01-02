@@ -220,6 +220,10 @@ def megatron_actor_runtime_env(env: Mapping[str, str] | None = None) -> dict[str
         "MEGATRON_KL0_DEEPGEMM_MASKED_EVAL",
         "MEGATRON_KL0_DEEPGEMM_MASKED_MAX_TOKENS",
         "MEGATRON_KL0_DEEPGEMM_DIRECT_DEEPEP",
+        "MEGATRON_KL0_SHARED_PREFIX_PREFILL",
+        "MEGATRON_KL0_EOS_SYNC_INTERVAL",
+        "MEGATRON_KL0_DIRECT_DEEPEP_STREAM",
+        "MEGATRON_KL0_DIRECT_DEEPEP_GRAPH",
         "MEGATRON_KL0_MOE_EVIDENCE_DIR",
     ):
         val = str(src.get(key, "") or "").strip()

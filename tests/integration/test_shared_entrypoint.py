@@ -822,6 +822,17 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                 actor.train_actor(0, dp_batch)
                 self.assertTrue(actor.get_kl0_state()["audit_reports"][0].exact)
 
+    def test_megatron_actor_runtime_env_forwards_track_a_opt_flags(self):
+        env = {
+            "MEGATRON_KL0_SHARED_PREFIX_PREFILL": "1",
+            "MEGATRON_KL0_EOS_SYNC_INTERVAL": "4",
+            "MEGATRON_KL0_DIRECT_DEEPEP_STREAM": "1",
+            "MEGATRON_KL0_DIRECT_DEEPEP_GRAPH": "0",
+        }
+        got = entrypoint.megatron_actor_runtime_env(env)
+        for key, expected in env.items():
+            self.assertEqual(got[key], expected)
+
 
 class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):
     def _make_barrier_actors(self, tmp_dir: Path, world_size: int = 2):
