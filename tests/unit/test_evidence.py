@@ -14,7 +14,7 @@ from slime_kl0.integrations.slime.dual_engine import (
     audit_batch,
     capture_sample,
 )
-from slime_kl0.integrations.slime.evidence import load_batch
+from slime_kl0.integrations.slime.evidence import load_batch, save_batch, save_sample
 from slime_kl0.integrations.slime.samples import training_traces_from_rollout_data
 
 
@@ -350,3 +350,119 @@ for i in (4, 8):
         state = actor.get_kl0_dual_state()
         self.assertEqual(state["rank"], 5)
         self.assertEqual(state["weight_version"], "2")
+
+    def test_save_batch_atomic_immutability_and_tamper_detection(self):
+        samples = [
+            SimpleNamespace(
+                tokens=[10 + i, 20 + i, 30 + i],
+                response_length=1,
+                metadata={"kl0_request_id": f"r7-idx{i}"},
+                index=i,
+                rollout_log_probs=[-0.25 * (i + 1)],
+                weight_versions=["5"],
+            )
+            for i in range(4)
+        ]
+        traces = save_batch(self.args.kl0_trace_dir, 7, samples)
+        self.assertEqual(len(traces), 4)
+
+        batch_path = Path(self.args.kl0_trace_dir, "rollout-7", "batch.json")
+        self.assertTrue(batch_path.is_file())
+        self.assertEqual(list(batch_path.parent.glob("sample-*.json")), [])
+
+        payload = json.loads(batch_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["version"], 1)
+        self.assertEqual(payload["rollout_id"], 7)
+        self.assertEqual(sorted(payload["samples"].keys()), ["0", "1", "2", "3"])
+
+        # Write-once immutability: second publish MUST raise FileExistsError.
+        with self.assertRaises(FileExistsError):
+            save_batch(self.args.kl0_trace_dir, 7, samples)
+
+        # Load in arbitrary reordered DP order with exact bit-level verification.
+        order = [3, 1, 0, 2]
+        batch_data = {
+            "sample_indices": order,
+            "tokens": [[10 + i, 20 + i, 30 + i] for i in order],
+            "response_lengths": [1] * len(order),
+            "rollout_log_probs": [[-0.25 * (i + 1)] for i in order],
+            "log_probs": [[-0.25 * (i + 1)] for i in order],
+            "loss_masks": [[1]] * len(order),
+        }
+        verified = load_batch(self.args.kl0_trace_dir, 7, batch_data)
+        self.assertEqual(verified["kl0_request_ids"], [f"r7-idx{i}" for i in order])
+        self.assertEqual(verified["weight_versions"], ["5"] * len(order))
+
+        # Tampering with logprob, token, request_id, or weight_version fails closed.
+        for field, mut in (
+            ("rollout_log_probs", [[-0.99], [-0.5], [-0.25], [-0.75]]),
+            ("tokens", [[99, 23, 33], [11, 21, 31], [10, 20, 30], [12, 22, 32]]),
+            ("kl0_request_ids", ["wrong", "r7-idx1", "r7-idx0", "r7-idx2"]),
+            ("weight_versions", ["6", "5", "5", "5"]),
+        ):
+            with self.subTest(tampered=field), self.assertRaises(ValueError):
+                load_batch(self.args.kl0_trace_dir, 7, dict(batch_data, **{field: mut}))
+
+        # Duplicate index or empty samples rejected on save_batch.
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            save_batch(self.args.kl0_trace_dir, 8, [])
+        with self.assertRaisesRegex(ValueError, "duplicate sample indices"):
+            save_batch(self.args.kl0_trace_dir, 8, [samples[0], samples[0]])
+
+    def test_load_batch_mixed_fallback_to_legacy_sample_and_by_index(self):
+        # Samples 0 and 1 stored in batch.json; sample 2 stored in legacy rollout-9/sample-2.json;
+        # sample 3 stored only in by-index/sample-3.json (async cross-rollout).
+        s0 = SimpleNamespace(
+            tokens=[1, 2], response_length=1, metadata={}, index=0, rollout_log_probs=[-0.5], weight_versions=["3"]
+        )
+        s1 = SimpleNamespace(
+            tokens=[3, 4], response_length=1, metadata={}, index=1, rollout_log_probs=[-0.25], weight_versions=["3"]
+        )
+        s2 = SimpleNamespace(
+            tokens=[5, 6], response_length=1, metadata={}, index=2, rollout_log_probs=[-0.75], weight_versions=["3"]
+        )
+        s3 = SimpleNamespace(
+            tokens=[7, 8], response_length=1, metadata={}, index=3, rollout_log_probs=[-0.125], weight_versions=["2"]
+        )
+        save_batch(self.args.kl0_trace_dir, 9, [s0, s1])
+        save_sample(self.args.kl0_trace_dir, 9, s2)
+        save_batch(self.args.kl0_trace_dir, None, [s3], allow_cross_rollout=True)
+
+        # Sync load_batch reads [0, 2, 1] seamlessly across batch.json + sample-2.json.
+        sync_data = {
+            "sample_indices": [0, 2, 1],
+            "tokens": [[1, 2], [5, 6], [3, 4]],
+            "response_lengths": [1, 1, 1],
+            "rollout_log_probs": [[-0.5], [-0.75], [-0.25]],
+        }
+        verified_sync = load_batch(self.args.kl0_trace_dir, 9, sync_data)
+        self.assertEqual(verified_sync["kl0_request_ids"], ["r9-idx0", "r9-idx2", "r9-idx1"])
+
+        # Async load_batch also falls back to by-index/sample-3.json.
+        mixed_data = {
+            "sample_indices": [0, 2, 3],
+            "tokens": [[1, 2], [5, 6], [7, 8]],
+            "response_lengths": [1, 1, 1],
+            "rollout_log_probs": [[-0.5], [-0.75], [-0.125]],
+        }
+        with self.assertRaises(FileNotFoundError):
+            load_batch(self.args.kl0_trace_dir, 9, mixed_data, allow_cross_rollout=False)
+        verified_async = load_batch(self.args.kl0_trace_dir, 9, mixed_data, allow_cross_rollout=True)
+        self.assertEqual(verified_async["kl0_request_ids"], ["r9-idx0", "r9-idx2", "async-idx3"])
+        self.assertEqual(verified_async["weight_versions"], ["3", "3", "2"])
+
+        # Corrupt batch.json metadata fails closed.
+        bad_batch = Path(self.args.kl0_trace_dir, "rollout-10", "batch.json")
+        bad_batch.parent.mkdir(parents=True, exist_ok=True)
+        bad_batch.write_text(json.dumps({"version": 1, "rollout_id": 999, "samples": {}}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "rollout_id mismatch"):
+            load_batch(self.args.kl0_trace_dir, 10, sync_data)
+
+    def test_save_batch_allow_cross_rollout_delegates_to_save_sample(self):
+        s0 = SimpleNamespace(
+            tokens=[1, 2], response_length=1, metadata={}, index=40, rollout_log_probs=[-0.5], weight_versions=["4"]
+        )
+        save_batch(self.args.kl0_trace_dir, 11, [s0], allow_cross_rollout=True)
+        self.assertTrue(Path(self.args.kl0_trace_dir, "rollout-11", "sample-40.json").is_file())
+        self.assertTrue(Path(self.args.kl0_trace_dir, "by-index", "sample-40.json").is_file())
+        self.assertFalse(Path(self.args.kl0_trace_dir, "rollout-11", "batch.json").exists())

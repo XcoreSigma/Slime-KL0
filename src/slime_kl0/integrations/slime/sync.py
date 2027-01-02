@@ -51,6 +51,35 @@ class EPRankPlan:
         return ordered
 
 
+def _group_and_slice_contiguous(
+    items: Sequence[tuple[int, tuple[int, ...], Any]],
+    world_size: int,
+) -> list[list[tuple[int, tuple[int, ...], Any]]]:
+    """Stable-group items by exact prompt tokens, then slice contiguously into balanced buckets.
+
+    Preserves first-seen prompt group order and within-group input order so identical prompts
+    (e.g. GRPO ``n_samples_per_prompt`` copies) co-locate on the same rank(s) while keeping
+    per-rank counts balanced within ``<= 1`` (first ``n % world_size`` ranks get ``q + 1`` items,
+    remaining ranks get ``q`` items).
+    """
+    grouped: dict[tuple[int, ...], list[tuple[int, tuple[int, ...], Any]]] = {}
+    for item in items:
+        grouped.setdefault(item[1], []).append(item)
+
+    ordered: list[tuple[int, tuple[int, ...], Any]] = []
+    for group_items in grouped.values():
+        ordered.extend(group_items)
+
+    q, r = divmod(len(ordered), world_size)
+    buckets: list[list[tuple[int, tuple[int, ...], Any]]] = []
+    start = 0
+    for rank in range(world_size):
+        size = q + (1 if rank < r else 0)
+        buckets.append(ordered[start : start + size])
+        start += size
+    return buckets
+
+
 def plan_fixed_ep_shards(
     request_ids: Sequence[str],
     prompts: Sequence[Sequence[int]],
@@ -58,8 +87,10 @@ def plan_fixed_ep_shards(
     world_size: int,
     dummy_prompt: Sequence[int] | None = None,
 ) -> EPRankPlan:
-    """Distribute prompts across all EP ranks with uniform ``pad_to`` step count.
+    """Distribute prompts across all EP ranks with prompt-grouped contiguous slicing.
 
+    Identical prompts are stably clustered by first appearance and sliced into contiguous
+    balanced blocks (rank sizes differ by at most 1, ``pad_to = ceil(n / world_size)``).
     Even when ``len(prompts) < world_size`` (some ranks receive zero real prompts), every rank
     receives a valid ``dummy_prompt`` and ``pad_to >= 1`` so all ranks execute identical EP
     collectives in lockstep. Dummy outputs are stripped on each rank before returning traces.
@@ -83,17 +114,19 @@ def plan_fixed_ep_shards(
     else:
         pad_tokens = norm_prompts[0]
 
-    buckets: list[list[tuple[int, str, tuple[int, ...]]]] = [[] for _ in range(world_size)]
-    for idx, (req_id, prompt) in enumerate(zip(request_ids, norm_prompts, strict=True)):
-        buckets[idx % world_size].append((idx, req_id, prompt))
+    items = [
+        (idx, prompt, req_id)
+        for idx, (req_id, prompt) in enumerate(zip(request_ids, norm_prompts, strict=True))
+    ]
+    buckets = _group_and_slice_contiguous(items, world_size)
 
     pad_to = max(len(bucket) for bucket in buckets)
     shards = tuple(
         EPRankShard(
             rank=rank,
             original_indices=tuple(item[0] for item in bucket),
-            request_ids=tuple(item[1] for item in bucket),
-            prompts=tuple(item[2] for item in bucket),
+            request_ids=tuple(item[2] for item in bucket),
+            prompts=tuple(item[1] for item in bucket),
             pad_to=pad_to,
             dummy_prompt=pad_tokens,
         )
@@ -148,7 +181,11 @@ def plan_continuous_ep_shards(
     *,
     world_size: int,
 ) -> ContinuousEPPlan:
-    """Distribute variable-length continuous requests across all EP ranks (allowing empty shards)."""
+    """Distribute variable-length continuous requests across all EP ranks with prompt grouping.
+
+    Identical prompts are stably clustered by first appearance and sliced into contiguous
+    balanced blocks (rank sizes differ by at most 1, allowing empty shards when ``n < world_size``).
+    """
     if type(world_size) is not int or world_size < 1:
         raise ValueError("world_size must be a positive integer")
     n = len(prompts)
@@ -157,7 +194,7 @@ def plan_continuous_ep_shards(
     if len(set(request_ids)) != n:
         raise ValueError("request_ids must be unique within a rollout batch")
 
-    buckets: list[list[tuple[int, tuple[str, tuple[int, ...], int, int]]]] = [[] for _ in range(world_size)]
+    items: list[tuple[int, tuple[int, ...], tuple[str, tuple[int, ...], int, int]]] = []
     for idx in range(n):
         ptoks = tuple(prompts[idx])
         if not ptoks or any(type(t) is not int or t < 0 for t in ptoks):
@@ -165,13 +202,14 @@ def plan_continuous_ep_shards(
         budget = max_new_tokens[idx]
         if type(budget) is not int or budget < 1:
             raise ValueError("max_new_tokens entries must be positive integers")
-        buckets[idx % world_size].append((idx, (request_ids[idx], ptoks, budget, int(seeds[idx]))))
+        items.append((idx, ptoks, (request_ids[idx], ptoks, budget, int(seeds[idx]))))
 
+    buckets = _group_and_slice_contiguous(items, world_size)
     shards = tuple(
         ContinuousEPShard(
             rank=rank,
             original_indices=tuple(item[0] for item in bucket),
-            requests=tuple(item[1] for item in bucket),
+            requests=tuple(item[2] for item in bucket),
         )
         for rank, bucket in enumerate(buckets)
     )

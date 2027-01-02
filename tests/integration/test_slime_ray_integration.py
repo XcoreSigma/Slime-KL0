@@ -575,6 +575,68 @@ class TestSharedMegatronRayLoop(unittest.TestCase):
         self.assertEqual([len(s.requests) for s in cplan.shards], [1, 0, 0, 0])
         self.assertEqual(cplan.reassemble([["A"], [], [], []]), ["A"])
 
+    def test_prompt_grouped_contiguous_ep_sharding_grpo_8g_16g_and_uneven(self):
+        # 8 unique prompts x 8 GRPO samples each = 64 samples, interleaved out of group order.
+        unique_prompts = [[100 + g] * (16 + g * 4) for g in range(8)]
+        req_ids: list[str] = []
+        prompts: list[list[int]] = []
+        for sample_copy in range(8):
+            for group_idx in range(8):
+                req_ids.append(f"g{group_idx}-c{sample_copy}")
+                prompts.append(unique_prompts[group_idx])
+
+        # 8G EP8: each of the 8 ranks gets all 8 copies of exactly 1 unique prompt!
+        plan8 = plan_fixed_ep_shards(req_ids, prompts, world_size=8)
+        self.assertEqual(plan8.pad_to, 8)
+        for rank, shard in enumerate(plan8.shards):
+            self.assertEqual(len(shard.prompts), 8)
+            self.assertEqual(set(shard.prompts), {tuple(unique_prompts[rank])})
+        # Reassemble restores original interleaved order exactly.
+        rank_outputs8 = [[f"out:{rid}" for rid in shard.request_ids] for shard in plan8.shards]
+        self.assertEqual(plan8.reassemble(rank_outputs8), [f"out:{rid}" for rid in req_ids])
+
+        # 16G EP16: each rank gets 4 identical copies of 1 unique prompt (rank 2*g and 2*g+1 share prompt g).
+        plan16 = plan_fixed_ep_shards(req_ids, prompts, world_size=16)
+        self.assertEqual(plan16.pad_to, 4)
+        for rank, shard in enumerate(plan16.shards):
+            self.assertEqual(len(shard.prompts), 4)
+            self.assertEqual(set(shard.prompts), {tuple(unique_prompts[rank // 2])})
+        rank_outputs16 = [[f"out:{rid}" for rid in shard.request_ids] for shard in plan16.shards]
+        self.assertEqual(plan16.reassemble(rank_outputs16), [f"out:{rid}" for rid in req_ids])
+
+        # Continuous sharding applies the exact same prompt-grouped contiguous allocation.
+        budgets = [128 + (i % 4) * 32 for i in range(64)]
+        seeds = [5000 + i for i in range(64)]
+        cplan16 = plan_continuous_ep_shards(req_ids, prompts, budgets, seeds, world_size=16)
+        for rank, shard in enumerate(cplan16.shards):
+            self.assertEqual(len(shard.requests), 4)
+            self.assertEqual({req[1] for req in shard.requests}, {tuple(unique_prompts[rank // 2])})
+        c_outputs = [[f"c:{req[0]}" for req in shard.requests] for shard in cplan16.shards]
+        self.assertEqual(cplan16.reassemble(c_outputs), [f"c:{rid}" for rid in req_ids])
+
+        # Uneven non-divisible case: 10 requests across 4 ranks -> sizes [3, 3, 2, 2], pad_to=3, diff <= 1.
+        uneven_prompts = [[1, 2], [3, 4], [1, 2], [5, 6], [3, 4], [1, 2], [5, 6], [7, 8], [3, 4], [7, 8]]
+        uneven_ids = [f"u{i}" for i in range(10)]
+        uplan = plan_fixed_ep_shards(uneven_ids, uneven_prompts, world_size=4)
+        self.assertEqual(uplan.pad_to, 3)
+        self.assertEqual([len(s.prompts) for s in uplan.shards], [3, 3, 2, 2])
+        # First prompt [1, 2] appears 3 times -> all 3 land on rank 0; second prompt [3, 4] appears 3 times -> rank 1.
+        self.assertEqual(set(uplan.shards[0].prompts), {(1, 2)})
+        self.assertEqual(set(uplan.shards[1].prompts), {(3, 4)})
+        self.assertEqual(set(uplan.shards[2].prompts), {(5, 6)})
+        self.assertEqual(set(uplan.shards[3].prompts), {(7, 8)})
+        self.assertEqual(
+            uplan.reassemble([[f"v:{rid}" for rid in s.request_ids] for s in uplan.shards]),
+            [f"v:{rid}" for rid in uneven_ids],
+        )
+
+        cuplan = plan_continuous_ep_shards(uneven_ids, uneven_prompts, [16] * 10, list(range(10)), world_size=4)
+        self.assertEqual([len(s.requests) for s in cuplan.shards], [3, 3, 2, 2])
+        self.assertEqual(
+            cuplan.reassemble([[f"v:{r[0]}" for r in s.requests] for s in cuplan.shards]),
+            [f"v:{rid}" for rid in uneven_ids],
+        )
+
 
 class TestDualEngineAuditOnlyHooks(unittest.TestCase):
     def test_audit_only_sglang_hooks_record_diffs_without_altering_training_and_export_cli_jsonl(self):

@@ -104,6 +104,7 @@ def apply_trace_to_sample(
     *,
     rollout_id: int | None = None,
     tokenizer: Any = None,
+    decoded_response: str | None = None,
     stop_reason: str | None = None,
     status: Any = None,
     backend: str = Backend.MEGATRON.value,
@@ -121,7 +122,9 @@ def apply_trace_to_sample(
     sample.weight_versions = [trace.weight_version]
     sample.loss_mask = [1] * resp_len
 
-    if tokenizer is not None:
+    if decoded_response is not None:
+        sample.response = decoded_response
+    elif tokenizer is not None:
         decode = getattr(tokenizer, "decode", None)
         if callable(decode):
             sample.response = decode(resp_tokens, skip_special_tokens=False)

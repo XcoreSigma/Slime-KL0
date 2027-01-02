@@ -334,6 +334,7 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
     def tearDown(self) -> None:
         entrypoint._LOCAL_ACTOR_REGISTRIES.clear()
         entrypoint._RAY_REGISTRY_HANDLES.clear()
+        entrypoint._RESOLVED_RAY_ACTORS.clear()
         entrypoint._TOKENIZER_CACHE.clear()
 
     def test_top_level_callables_load_and_fail_closed_when_unbound(self):
@@ -697,6 +698,129 @@ class TestSharedEntrypointAndEvidence(unittest.TestCase):
                     )
                     self.assertEqual(hf_calls, [("/models/hf-tok", True)])
                     self.assertEqual(out.samples[0][0].reward, 13.0)
+
+    def test_resolved_ray_actors_cache_hits_and_invalidates_on_unbind_and_rebind(self):
+        fake_ray = _FakeRayModule()
+        get_actor_calls: list[tuple[str, str]] = []
+        orig_get_actor = fake_ray.get_actor
+
+        def _counting_get_actor(name: str, *, namespace: str):
+            get_actor_calls.append((namespace, name))
+            return orig_get_actor(name, namespace=namespace)
+
+        fake_ray.get_actor = _counting_get_actor  # type: ignore[method-assign]
+
+        actors_v1 = [_FakeRayActorHandle(_FakeActorBase(rank=r, world_size=2)) for r in range(2)]
+        actors_v2 = [_FakeRayActorHandle(_FakeActorBase(rank=r, world_size=2)) for r in range(2)]
+
+        with stub_modules({"ray": fake_ray}):
+            bind_shared_actors(actors_v1, registry_name="reg-cache", namespace="ns-cache", use_ray=True)
+            # First lookup hits Ray; subsequent lookups hit _RESOLVED_RAY_ACTORS cache.
+            r1 = resolve_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            r2 = resolve_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            r3 = resolve_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            self.assertEqual(r1, tuple(actors_v1))
+            self.assertEqual(r2, r1)
+            self.assertEqual(r3, r1)
+            self.assertEqual(len(get_actor_calls), 1)
+
+            # Unbind clears _RESOLVED_RAY_ACTORS so next resolve fails closed on missing actor.
+            unbind_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            self.assertNotIn(("ns-cache", "reg-cache"), entrypoint._RESOLVED_RAY_ACTORS)
+            with self.assertRaisesRegex(ValueError, "Failed to look up actor"):
+                resolve_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            self.assertEqual(len(get_actor_calls), 2)
+
+            # Rebind under the same name invalidates stale cache and returns the new actors.
+            bind_shared_actors(actors_v2, registry_name="reg-cache", namespace="ns-cache", use_ray=True)
+            r4 = resolve_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+            self.assertEqual(r4, tuple(actors_v2))
+            self.assertEqual(len(get_actor_calls), 3)
+            unbind_shared_actors("reg-cache", namespace="ns-cache", use_ray=True)
+
+    def test_prompt_tokenization_dedup_batch_decode_and_timing_metrics(self):
+        fake_megatron, _tracker = make_fake_megatron_kl0()
+
+        class _CountingBatchTok:
+            def __init__(self) -> None:
+                self.encode_calls: list[str] = []
+                self.decode_calls: int = 0
+                self.batch_decode_calls: list[tuple[list[list[int]], bool]] = []
+
+            def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+                self.encode_calls.append(text)
+                return [ord(ch) for ch in text]
+
+            def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+                self.decode_calls += 1
+                return f"dec:{list(ids)}:skip={skip_special_tokens}"
+
+            def batch_decode(self, sequences: Sequence[Sequence[int]], skip_special_tokens: bool = False) -> list[str]:
+                seq_lists = [list(s) for s in sequences]
+                self.batch_decode_calls.append((seq_lists, skip_special_tokens))
+                return [f"dec:{s}:skip={skip_special_tokens}" for s in seq_lists]
+
+        tok = _CountingBatchTok()
+        with TemporaryDirectory() as tmp, stub_modules({"megatron_kl0": fake_megatron}):
+            tdir = Path(tmp)
+            args = _valid_args(
+                tdir,
+                kl0_actor_registry_name="job-dedup-batch",
+                kl0_tokenizer=tok,
+                rollout_batch_size=16,
+                rollout_max_response_len=3,
+            )
+            actor_cls = create_shared_megatron_actor_cls(_FakeActorBase)
+            actors = []
+            for r in range(2):
+                a = actor_cls(rank=r, world_size=2)
+                a.init(args, role="actor")
+                actors.append(a)
+            bind_shared_actors(actors, registry_name="job-dedup-batch", use_ray=False)
+
+            # 2 unique prompts x 8 copies each = 16 samples.
+            group_a = [_FakeSample(index=i, prompt="alpha") for i in range(8)]
+            group_b = [_FakeSample(index=8 + i, prompt="beta") for i in range(8)]
+            ds = _GroupedDataSource([[group_a, group_b]])
+
+            out = generate_shared_rollout(args, rollout_id=0, data_source=ds)
+
+            # Prompt tokenization deduplicated: 2 unique prompts -> 2 encode calls instead of 16.
+            self.assertEqual(tok.encode_calls, ["alpha", "beta"])
+            # Response decoding used single batch_decode call, zero per-sample decode calls.
+            self.assertEqual(tok.decode_calls, 0)
+            self.assertEqual(len(tok.batch_decode_calls), 1)
+            self.assertEqual(len(tok.batch_decode_calls[0][0]), 16)
+            self.assertFalse(tok.batch_decode_calls[0][1])
+
+            # Decoded text matches decode(..., skip_special_tokens=False) exactly.
+            flat = [s for grp in out.samples for s in grp]
+            for s in flat:
+                expected = f"dec:{s.tokens[-s.response_length:]}:skip=False"
+                self.assertEqual(s.response, expected)
+
+            # Single atomic batch.json written instead of 16 per-sample files.
+            batch_file = tdir / "traces" / "rollout-0" / "batch.json"
+            self.assertTrue(batch_file.is_file())
+            self.assertEqual(list(batch_file.parent.glob("sample-*.json")), [])
+
+            # Lightweight scalar timing metrics present and float-typed.
+            for metric_key in (
+                "kl0/actor_rpc_ms",
+                "kl0/evidence_save_ms",
+                "kl0/driver_post_ms",
+                "kl0/rollout_fn_ms",
+            ):
+                self.assertIn(metric_key, out.metrics)
+                self.assertIsInstance(out.metrics[metric_key], float)
+                self.assertGreaterEqual(out.metrics[metric_key], 0.0)
+            self.assertTrue(all(type(v) in (int, float) for v in out.metrics.values()))
+
+            # Post-rollout audit via batch.json passes cleanly across both EP ranks.
+            for rank, actor in enumerate(actors):
+                dp_batch = _split_by_dp_no_metadata(out.samples, rank, 2)
+                actor.train_actor(0, dp_batch)
+                self.assertTrue(actor.get_kl0_state()["audit_reports"][0].exact)
 
 
 class TestDeadlockFreeMultiRankAndSeeds(unittest.TestCase):

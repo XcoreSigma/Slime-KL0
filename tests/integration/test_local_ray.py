@@ -89,6 +89,13 @@ class LocalRayTests(unittest.TestCase):
                 self.assertEqual([s.tokens for s in samples], [[1, 8], [2, 8], [3, 8]])
                 checks = [actor.replay.remote(i, tmp, samples[i::2][::-1]) for i, actor in enumerate(actors)]
                 self.assertEqual(ray.get(checks, timeout=30), [2, 1])
-                self.assertEqual(len(list(Path(tmp, "rollout-0").glob("sample-*.json"))), 3)
+                batch_file = Path(tmp, "rollout-0", "batch.json")
+                self.assertTrue(batch_file.is_file())
+                import json
+
+                payload = json.loads(batch_file.read_text(encoding="utf-8"))
+                self.assertEqual(payload["version"], 1)
+                self.assertEqual(payload["rollout_id"], 0)
+                self.assertEqual(len(payload["samples"]), 3)
             finally:
                 unbind_shared_actors(name)

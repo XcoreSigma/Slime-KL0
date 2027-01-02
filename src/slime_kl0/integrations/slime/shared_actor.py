@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 from ...audit import AuditResult, Trace, compare
@@ -21,7 +22,7 @@ from ...backends.megatron import (
     load_megatron_kl0,
 )
 from ...config import AuditPolicy
-from .evidence import load_batch, save_sample
+from .evidence import load_batch, save_batch
 from .options import backend_policy
 from .samples import (
     apply_trace_to_sample,
@@ -704,6 +705,7 @@ def make_shared_rollout_fn(
         if evaluation:
             raise NotImplementedError("shared Megatron KL0 does not support evaluation rollouts")
 
+        t_fn0 = time.perf_counter()
         batch_size = int(getattr(args, "rollout_batch_size", 1))
         raw_samples = list(data_source.get_samples(batch_size))
         samples, _grouped = _flatten_preserving_groups(raw_samples)
@@ -732,8 +734,22 @@ def make_shared_rollout_fn(
         if len(set(request_ids)) != len(request_ids):
             request_ids = [f"r{int(rollout_id)}-s{i}-{rid}" for i, rid in enumerate(request_ids)]
 
-        prompts = [extract_prompt_tokens(s, tokenizer=tokenizer) for s in samples]
+        # Deduplicate text-prompt tokenization across identical prompts (e.g. GRPO n_samples_per_prompt).
+        encoded_prompt_cache: dict[str, tuple[int, ...]] = {}
+        prompts: list[tuple[int, ...]] = []
+        for sample in samples:
+            raw_tokens = getattr(sample, "tokens", None)
+            raw_prompt = getattr(sample, "prompt", None)
+            if (raw_tokens is None or len(raw_tokens) == 0) and isinstance(raw_prompt, str) and raw_prompt:
+                cached = encoded_prompt_cache.get(raw_prompt)
+                if cached is None:
+                    cached = extract_prompt_tokens(sample, tokenizer=tokenizer)
+                    encoded_prompt_cache[raw_prompt] = cached
+                prompts.append(cached)
+            else:
+                prompts.append(extract_prompt_tokens(sample, tokenizer=tokenizer))
 
+        t_rpc0 = time.perf_counter()
         if continuous:
             make_request_seed = load_megatron_kl0().make_request_seed
 
@@ -795,7 +811,9 @@ def make_shared_rollout_fn(
                 per_rank_kwargs=per_rank_kwargs,
                 on_failure=_abort_actors,
             )
+        actor_rpc_ms = (time.perf_counter() - t_rpc0) * 1000.0
 
+        t_post0 = time.perf_counter()
         weight_version = coordinator.verify_uniform_version(rank_payloads)
         per_rank_pairs = [
             list(
@@ -815,23 +833,51 @@ def make_shared_rollout_fn(
             prompt = prompts[index]
             if trace.tokens[:-len(trace.logprobs)] != prompt:
                 raise CollectiveSyncError("actor returned a different prompt")
-        for sample, (trace, stop_reason) in zip(samples, ordered_pairs, strict=True):
+
+        decoded_responses: list[str] | None = None
+        if tokenizer is not None:
+            batch_decode = getattr(tokenizer, "batch_decode", None)
+            if callable(batch_decode):
+                resp_token_lists = [list(trace.tokens[-len(trace.logprobs) :]) for trace, _ in ordered_pairs]
+                decoded = list(batch_decode(resp_token_lists, skip_special_tokens=False))
+                if len(decoded) != len(ordered_pairs):
+                    raise RuntimeError(
+                        f"tokenizer.batch_decode returned {len(decoded)} responses for {len(ordered_pairs)} samples"
+                    )
+                decoded_responses = decoded
+
+        for idx, (sample, (trace, stop_reason)) in enumerate(zip(samples, ordered_pairs, strict=True)):
             apply_trace_to_sample(
                 sample,
                 trace,
                 rollout_id=int(rollout_id),
-                tokenizer=tokenizer,
+                tokenizer=None if decoded_responses is not None else tokenizer,
+                decoded_response=decoded_responses[idx] if decoded_responses is not None else None,
                 stop_reason=stop_reason,
             )
-            if resolved_trace_dir is not None:
-                save_sample(resolved_trace_dir, int(rollout_id), sample)
-            if reward_fn is not None:
+
+        evidence_save_ms = 0.0
+        if resolved_trace_dir is not None:
+            t_ev0 = time.perf_counter()
+            save_batch(resolved_trace_dir, int(rollout_id), samples)
+            evidence_save_ms = (time.perf_counter() - t_ev0) * 1000.0
+
+        if reward_fn is not None:
+            for sample in samples:
                 sample.reward = reward_fn(args, sample)
+
+        t_end = time.perf_counter()
+        driver_post_ms = (t_end - t_post0) * 1000.0
+        rollout_fn_ms = (t_end - t_fn0) * 1000.0
 
         metrics: dict[str, int | float] = {
             "kl0/num_samples": int(len(samples)),
             "kl0/world_size": int(coordinator.world_size),
             "kl0/continuous": 1 if continuous else 0,
+            "kl0/actor_rpc_ms": float(actor_rpc_ms),
+            "kl0/evidence_save_ms": float(evidence_save_ms),
+            "kl0/driver_post_ms": float(driver_post_ms),
+            "kl0/rollout_fn_ms": float(rollout_fn_ms),
         }
         if weight_version.isdigit():
             metrics["kl0/weight_version"] = int(weight_version)

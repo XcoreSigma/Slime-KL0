@@ -51,6 +51,8 @@ _SGLANG_REPLAY_HOOK = "slime_kl0.integrations.slime.dual_engine.audit_batch"
 _LOCAL_ACTOR_REGISTRIES: dict[tuple[str, str], tuple[Any, ...]] = {}
 # Strong references to Ray named registry actor handles kept alive until ``unbind_shared_actors()``.
 _RAY_REGISTRY_HANDLES: dict[tuple[str, str], Any] = {}
+# Per-process cache of resolved Ray actor handle tuples keyed by ``(namespace, registry_name)``.
+_RESOLVED_RAY_ACTORS: dict[tuple[str, str], tuple[Any, ...]] = {}
 # Per-process cache for tokenizers resolved from serializable ``args.kl0_tokenizer_path``.
 _TOKENIZER_CACHE: dict[tuple[str, bool], Any] = {}
 
@@ -499,11 +501,14 @@ def bind_shared_actors(
         raise ValueError("registry_name must be a non-empty string")
     handles = extract_actor_handles(actor_model_or_handles)
     ray_mode = _handles_use_ray(handles) if use_ray is None else bool(use_ray)
+    key = (namespace, registry_name)
     if ray_mode:
         registry_actor = _create_ray_registry_actor(registry_name, namespace, handles)
-        _RAY_REGISTRY_HANDLES[(namespace, registry_name)] = registry_actor
+        _RAY_REGISTRY_HANDLES[key] = registry_actor
+        _RESOLVED_RAY_ACTORS.pop(key, None)
         return registry_actor
-    _LOCAL_ACTOR_REGISTRIES[(namespace, registry_name)] = handles
+    _LOCAL_ACTOR_REGISTRIES[key] = handles
+    _RESOLVED_RAY_ACTORS.pop(key, None)
     return handles
 
 
@@ -521,6 +526,8 @@ def resolve_shared_actors(
         return _LOCAL_ACTOR_REGISTRIES[key]
     if use_ray is False:
         raise RuntimeError(f"shared actor registry {namespace}/{registry_name!r} is not bound")
+    if key in _RESOLVED_RAY_ACTORS:
+        return _RESOLVED_RAY_ACTORS[key]
 
     import ray
 
@@ -528,6 +535,7 @@ def resolve_shared_actors(
     handles = tuple(ray.get(registry_actor.get_actors.remote()))
     if not handles:
         raise RuntimeError(f"shared actor registry {namespace}/{registry_name!r} returned no actor handles")
+    _RESOLVED_RAY_ACTORS[key] = handles
     return handles
 
 
@@ -539,6 +547,7 @@ def unbind_shared_actors(
 ) -> None:
     """Tear down a bound local or Ray named actor registry."""
     key = (namespace, registry_name)
+    _RESOLVED_RAY_ACTORS.pop(key, None)
     if key in _LOCAL_ACTOR_REGISTRIES:
         del _LOCAL_ACTOR_REGISTRIES[key]
         if use_ray is not True:
